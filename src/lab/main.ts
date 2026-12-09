@@ -9,7 +9,8 @@ import { loadCalibration, saveCalibration, type Calibration } from "../vision/ca
 import { runCalibrationFlow } from "./calibrationFlow";
 import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarker";
 import { GesturePipeline, DEFAULT_PIPELINE, GROOVE_LEVELS, type HandView, type HandInput } from "../vision/pipeline";
-import { PitchLanes } from "../vision/pitchLanes";
+import { PitchLanes, laneToMidi } from "../vision/pitchLanes";
+import { strokeToEvents, type StrokePoint } from "../draw/strokeToEvents";
 import { GROOVES, GROOVE_NAMES } from "../audio/drums";
 import { Rolling, fmt } from "./stats";
 import { RadialMenu } from "./radialMenu";
@@ -47,10 +48,133 @@ let pianoStatus = "yükleniyor…";
 const INSTRUMENT_KEY = "dts.instrument.v1";
 let instrument: InstrumentDef = INSTRUMENTS[0];
 const RECORD_ITEM = "__record";
+const DRAW_ITEM = "__draw";
 const menu = new RadialMenu([
   ...INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })),
   { id: RECORD_ITEM, label: "● Kayıt", hue: 355 },
+  { id: DRAW_ITEM, label: "✎ Çiz / Çal", hue: 285 },
 ]);
+
+// ---------- DRAW mode (spec 00 §1.3): draw a line, the playhead plays it ----------
+let drawMode = false;
+interface DrawnStroke {
+  points: StrokePoint[];
+  hue: number;
+  name: string;
+}
+const strokes: DrawnStroke[] = [];
+const liveStrokes = new Map<number, DrawnStroke>();
+let strokeCount = 0;
+
+function setDrawMode(on: boolean) {
+  drawMode = on;
+  $("draw-toggle").classList.toggle("on", on);
+  $("draw-toggle").textContent = on ? "✎ Çizim modu: açık" : "✎ Çizim modu";
+  if (on) engine.loopCommand("transport");
+  liveStrokes.clear();
+}
+
+/** Follows the playing hand in DRAW mode; on release the stroke becomes notes in the loop. */
+function trackStrokes(v: HandView[]) {
+  const right = DEFAULT_PIPELINE.menuZoneX;
+  for (const h of v) {
+    const drawing = h.phase === "ENGAGED" && !h.silent && h.tip.x <= right;
+    let st = liveStrokes.get(h.id);
+    if (drawing) {
+      if (!st) {
+        st = { points: [], hue: instrument.hue, name: instrument.name };
+        liveStrokes.set(h.id, st);
+      }
+      st.points.push({ x: Math.max(0, h.tip.x / right), y: h.tip.y });
+    } else if (st && h.phase !== "GRACE") {
+      finishStroke(st);
+      liveStrokes.delete(h.id);
+    }
+  }
+  for (const [id, st] of liveStrokes) {
+    if (!v.some((h) => h.id === id)) {
+      finishStroke(st);
+      liveStrokes.delete(id);
+    }
+  }
+}
+
+function finishStroke(st: DrawnStroke) {
+  if (st.points.length < 2) return;
+  const beats = loop?.beats ?? 8;
+  const groove = instrument.kind === "drums";
+  const cfg = lanesForDrawing.cfg;
+  const lanes = new PitchLanes(groove ? { ...cfg, lanes: GROOVE_LEVELS } : cfg);
+  const events = strokeToEvents(st.points, {
+    loopBeats: beats,
+    stepsPerBeat: 4,
+    laneAt: (y) => Math.floor(lanes.laneCoord(y)),
+    laneValue: (lane) => (groove ? lane : laneToMidi(lane, cfg)),
+    mode: groove ? "groove" : "notes",
+    velocity: 0.8,
+    idBase: 1000 + (strokeCount++ % 1500) * 64,
+  });
+  if (!events.length) return;
+  strokes.push(st);
+  engine.loopCommand("draw", {
+    spec: { kind: instrument.kind, name: instrument.name, preset: instrument.preset, kit: instrument.kit },
+    events,
+  });
+}
+
+/** Drawn strokes stay on screen; the playhead sweeps over them. */
+function drawStrokes(w: number, h: number) {
+  const right = DEFAULT_PIPELINE.menuZoneX * w;
+  const muted = new Set((loop?.tracks ?? []).filter((t) => t.muted).map((t) => t.name));
+  ctx2d.save();
+  ctx2d.lineCap = "round";
+  ctx2d.lineJoin = "round";
+  ctx2d.globalCompositeOperation = "lighter";
+  const all = [...strokes, ...liveStrokes.values()];
+  let head = -1;
+  if (loop && loop.state !== "idle" && loop.state !== "countIn" && !loop.freeRun) {
+    const bpm = Number($<HTMLInputElement>("bpm").value);
+    const dt = (performance.now() - loopAt) / 1000;
+    head = ((loop.pos + dt * (bpm / 60)) % loop.beats) / loop.beats;
+  }
+  for (const st of all) {
+    const dim = muted.has(st.name) ? 0.25 : 1;
+    for (const pass of [0, 1]) {
+      ctx2d.strokeStyle = `hsla(${st.hue}, 95%, ${pass ? 80 : 60}%, ${(pass ? 0.9 : 0.18) * dim})`;
+      ctx2d.lineWidth = (pass ? 4 : 18) * dpr;
+      ctx2d.beginPath();
+      st.points.forEach((p, i) => (i ? ctx2d.lineTo(p.x * right, p.y * h) : ctx2d.moveTo(p.x * right, p.y * h)));
+      ctx2d.stroke();
+    }
+    // points under the playhead light up
+    if (head >= 0) {
+      for (const p of st.points) {
+        if (Math.abs(p.x - head) < 0.008) {
+          ctx2d.fillStyle = `hsla(${st.hue}, 100%, 85%, ${0.9 * dim})`;
+          ctx2d.beginPath();
+          ctx2d.arc(p.x * right, p.y * h, 9 * dpr, 0, Math.PI * 2);
+          ctx2d.fill();
+        }
+      }
+    }
+  }
+  ctx2d.restore();
+  if (!drawMode || !loop) return;
+  // beat grid + playhead
+  ctx2d.save();
+  for (let b = 0; b <= loop.beats; b++) {
+    ctx2d.fillStyle = b % 4 === 0 ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.07)";
+    ctx2d.fillRect((b / loop.beats) * right, 0, dpr, h);
+  }
+  if (head >= 0) {
+    ctx2d.fillStyle = "rgba(255,255,255,0.85)";
+    ctx2d.fillRect(head * right - dpr, 0, 2 * dpr, h);
+  }
+  ctx2d.fillStyle = "rgba(220,200,255,0.9)";
+  ctx2d.font = `600 ${13 * dpr}px system-ui`;
+  ctx2d.fillText("✎ ÇİZİM MODU · pinch ile çiz, çizgi döngüde çalar", 12 * dpr, 22 * dpr);
+  ctx2d.restore();
+}
 
 // ---------- looper UI ----------
 let loop: LoopInfo | null = null;
@@ -81,7 +205,12 @@ function renderTracks(l: LoopInfo) {
 
 function bindLoopControls() {
   $<HTMLButtonElement>("loop-rec").onclick = toggleRecord;
-  $<HTMLButtonElement>("loop-clear").onclick = () => engine.loopCommand("clear");
+  $<HTMLButtonElement>("loop-clear").onclick = () => {
+    engine.loopCommand("clear");
+    strokes.length = 0;
+    if (drawMode) setTimeout(() => engine.loopCommand("transport"), 50);
+  };
+  $<HTMLButtonElement>("draw-toggle").onclick = () => setDrawMode(!drawMode);
   $<HTMLInputElement>("loop-metro").onchange = (e) => engine.loopCommand("metronome", { on: (e.target as HTMLInputElement).checked });
   let lastTracks = "";
   engine.onLoop = (l) => {
@@ -90,6 +219,9 @@ function bindLoopControls() {
     const key = JSON.stringify([l.tracks, l.state, l.recId, l.freeRun]);
     if (key !== lastTracks) {
       lastTracks = key;
+      // a deleted draw track takes its strokes with it
+      const drawNames = new Set(l.tracks.filter((t) => t.draw).map((t) => t.name));
+      for (let i = strokes.length - 1; i >= 0; i--) if (!drawNames.has(strokes[i].name)) strokes.splice(i, 1);
       renderTracks(l);
     }
   };
@@ -346,8 +478,10 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
     while (tr.length && now - tr[0].t > TRAIL_MS) tr.shift();
     trails.set(h.id, tr);
   }
+  if (drawMode) trackStrokes(v);
   const chosen = menu.update(v, now, canvas.clientWidth / Math.max(1, canvas.clientHeight));
   if (chosen === RECORD_ITEM) toggleRecord();
+  else if (chosen === DRAW_ITEM) setDrawMode(!drawMode);
   else if (chosen) selectInstrument(chosen);
   if (eventCount > 0 && flashMode && v.some((h) => h.phase === "ENGAGED")) flash();
 }
@@ -363,6 +497,10 @@ window.addEventListener("keydown", (e) => {
   if (digit && engine && !(e.target instanceof HTMLInputElement)) {
     const def = INSTRUMENTS[Number(digit[1]) - 1];
     if (def) selectInstrument(def.id);
+    return;
+  }
+  if (e.code === "KeyD" && engine && !(e.target instanceof HTMLInputElement)) {
+    setDrawMode(!drawMode);
     return;
   }
   if (e.code === "KeyR" && engine && !(e.target instanceof HTMLInputElement)) {
@@ -503,7 +641,7 @@ function draw() {
   ctx2d.globalCompositeOperation = "lighter";
   ctx2d.lineCap = "round";
   ctx2d.lineJoin = "round";
-  for (const tr of trails.values()) {
+  for (const tr of drawMode ? [] : trails.values()) {
     for (const pass of [0, 1]) {
       for (let i = 1; i < tr.length; i++) {
         const a = tr[i - 1], b = tr[i];
@@ -522,6 +660,7 @@ function draw() {
   }
   ctx2d.restore();
 
+  drawStrokes(w, h);
   drawLoop(w, h);
   drawMenu(w, h);
 
@@ -745,4 +884,13 @@ function drawMenu(w: number, h: number) {
 }
 
 // Exposed for console debugging.
-Object.assign(window, { dts: { get engine() { return engine; }, EV, menu } });
+Object.assign(window, {
+  dts: {
+    get engine() {
+      return engine;
+    },
+    EV,
+    menu,
+    drawStroke: (points: StrokePoint[]) => finishStroke({ points, hue: instrument.hue, name: instrument.name }),
+  },
+});
