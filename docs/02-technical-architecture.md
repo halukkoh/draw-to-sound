@@ -73,7 +73,7 @@ Model: `hand_landmarker.task` (float16, giriş 192×192 palm / 224×224 landmark
 1. **Yakalama:** 1280×720 tercih, 60 fps varsa iste (`frameRate: {ideal: 60}`). Çıkarım için 640 px genişliğe ölçek yeterli; görsel için tam çözünürlük.
 2. **Çıkarım:** `runningMode: "VIDEO"`, `numHands: 2`, güven eşikleri 0.5 → kalibrasyonla 0.4–0.7 arası ayarlanabilir.
 3. **Ayna:** Görüntü kullanıcıya aynalanmış gösterilir; handedness etiketi buna göre düzeltilir (MediaPipe aynalanmamış girişi varsayar).
-4. **Filtre:** Her landmark ekseni için One Euro filtre (min_cutoff ≈ 1.0 Hz, beta ≈ 0.007 başlangıç; kalibrasyonda ince ayar). Yavaş harekette jitter yok, hızlı harekette gecikme düşük.
+4. **Filtre:** Her landmark ekseni için One Euro filtre (normalize koordinatlarda min_cutoff ≈ 1.0 Hz, beta ≈ 3 başlangıç; kalibrasyonda ince ayar. Makaledeki beta ≈ 0.007 piksel birimleri içindir). Yavaş harekette jitter yok, hızlı harekette gecikme düşük.
 5. **Özellikler (FeatureExtractor):** el ölçeği (bilek→orta parmak MCP mesafesi; tüm mesafeler buna normalize edilir, kameraya uzaklıktan bağımsız), işaret ucu konumu, hız/ivme (filtrelenmiş türev), pinch mesafesi, el açıklığı (parmak uçlarının avuç merkezine ortalama uzaklığı), el dönüşü (avuç normali ve bilek→orta MCP açısı, world landmarks'tan), eğrilik/dairesellik (son 500 ms yol üzerinde), iki el mesafesi ve açısı.
 6. **Kalite:** el başına güven, kare süresi, parlaklık histogramı; eşik altında "takip zayıf" durumu.
 7. **Tahmin:** Sabit hız modeliyle `t + gecikme_tahmini` anına ekstrapolasyon (maks. 40 ms, hızla sınırlı).
