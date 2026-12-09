@@ -50,7 +50,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     };
     // Only the live drum slot reports steps (for the on-screen bar).
     this.live = makeSlot(PIANO, { ...this.ctx, onStep: this.postStep });
-    this.looper = new Looper(sampleRate, (spec, id) => makeSlot(spec, this.ctx, id * 1000));
+    this.looper = new Looper(sampleRate, (spec, id) => makeSlot(spec, this.ctx, id * 100000));
 
     this.port.onmessage = (e: MessageEvent) => {
       const d = e.data;
@@ -82,7 +82,7 @@ class EngineProcessor extends AudioWorkletProcessor {
 
   private postStep = (step: number, level: number) => this.port.postMessage({ type: "step", step, level });
 
-  private loopCommand(d: { action: string; id?: number; muted?: boolean; bars?: number; on?: boolean }) {
+  private loopCommand(d: { action: string; id?: number; muted?: boolean; bars?: number; on?: boolean; spec?: InstrumentSpec; events?: number[] }) {
     const L = this.looper;
     switch (d.action) {
       case "record":
@@ -91,6 +91,12 @@ class EngineProcessor extends AudioWorkletProcessor {
         break;
       case "clear":
         L.clear();
+        break;
+      case "transport":
+        L.startTransport();
+        break;
+      case "draw":
+        L.addDrawEvents(d.spec!, d.events!);
         break;
       case "mute":
         L.setMuted(d.id!, !!d.muted);
@@ -154,7 +160,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       freeRun: L.freeRun,
     };
     if (this.tracksDirty) {
-      msg.tracks = L.tracks.map((t) => ({ id: t.id, name: t.name, muted: t.muted, events: t.events.length / 5 }));
+      msg.tracks = L.tracks.map((t) => ({ id: t.id, name: t.name, muted: t.muted, draw: t.draw, events: t.events.length / 5 }));
       this.tracksDirty = false;
     }
     this.port.postMessage(msg);

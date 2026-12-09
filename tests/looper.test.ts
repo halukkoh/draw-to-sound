@@ -173,3 +173,18 @@ describe("Looper", () => {
     expect(fired).toBeLessThan(1.05);
   });
 });
+
+describe("Looper draw tracks", () => {
+  it("strokes of one instrument go to one draw track and play on the loop", () => {
+    const { l, slots } = setup();
+    l.startTransport();
+    expect(l.state).toBe("playing");
+    expect(l.bars).toBe(2);
+    l.addDrawEvents(piano, [0.5, EV.NOTE_ON, 1000, 60, 0.8, 1, EV.NOTE_OFF, 1000, 0, 0]);
+    l.addDrawEvents(piano, [2, EV.NOTE_ON, 1064, 62, 0.8, 3, EV.NOTE_OFF, 1064, 0, 0]);
+    expect(l.tracks).toHaveLength(1);
+    expect(l.tracks[0].draw).toBe(true);
+    runBeats(l, 8);
+    expect(slots[0].played.filter((e) => e[0] === EV.NOTE_ON).map((e) => e[2])).toEqual([60, 62]);
+  });
+});

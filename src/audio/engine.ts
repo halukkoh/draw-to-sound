@@ -14,7 +14,7 @@ export interface LoopInfo {
   recId: number | null;
   /** First take: the loop length is still open (ends when record is pressed again). */
   freeRun: boolean;
-  tracks: { id: number; name: string; muted: boolean; events: number }[];
+  tracks: { id: number; name: string; muted: boolean; draw: boolean; events: number }[];
 }
 
 export interface InstrumentManifest {
@@ -130,7 +130,7 @@ export class AudioEngine {
   loop: LoopInfo = { state: "idle", pos: 0, beats: 8, bars: 2, countIn: 0, recId: null, freeRun: false, tracks: [] };
   onLoop: ((l: LoopInfo) => void) | null = null;
 
-  loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome", args: Record<string, unknown> = {}): void {
+  loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome" | "transport" | "draw", args: Record<string, unknown> = {}): void {
     this.node?.port.postMessage({ type: "loop", action, ...args });
   }
 
