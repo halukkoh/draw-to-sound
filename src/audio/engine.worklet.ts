@@ -9,6 +9,7 @@ import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY } from "./controlEvents";
 import { Sampler } from "./sampler";
 import { Synth, type SynthPreset } from "./synth";
+import { DrumSynth, type DrumKit } from "./drums";
 
 declare const sampleRate: number;
 declare const currentFrame: number;
@@ -52,8 +53,9 @@ class EngineProcessor extends AudioWorkletProcessor {
   private sampler = new Sampler({ maxVoices: 48, releaseSec: 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
   private allLayers: number[] = [];
   /** Which engine answers NOTE_ON: the multi-sampler (with additive fallback) or the synth. */
-  private active: "sampler" | "synth" = "sampler";
+  private active: "sampler" | "synth" | "drums" = "sampler";
   private synth: Synth | null = null;
+  private drums: DrumSynth | null = null;
   private R = new Float32Array(128);
   private mono = new Float32Array(128);
 
@@ -72,6 +74,10 @@ class EngineProcessor extends AudioWorkletProcessor {
           const preset = d.preset as SynthPreset;
           if (this.synth) this.synth.setPreset(preset);
           else this.synth = new Synth(sampleRate, preset);
+        } else if (d.kind === "drums") {
+          const kit = d.preset as DrumKit;
+          if (this.drums) this.drums.setKit(kit);
+          else this.drums = new DrumSynth(sampleRate, kit);
         }
       } else if (d?.type === "zone") {
         this.sampler.addZone({ root: d.root, layer: d.layer, sampleRate: d.sampleRate, left: d.left, right: d.right });
@@ -106,7 +112,8 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (sentAt > 0) this.latencies.push(arrivalAbsMs - sentAt);
       switch (type) {
         case EV.NOTE_ON:
-          if (this.active === "synth" && this.synth) this.synth.noteOn(id, a, b);
+          if (this.active === "drums" && this.drums) this.drums.trigger(a, b);
+          else if (this.active === "synth" && this.synth) this.synth.noteOn(id, a, b);
           else if (!this.sampler.noteOn(id, a, b, this.allLayers)) this.noteOn(id, a, b);
           break;
         case EV.NOTE_OFF:
@@ -174,6 +181,7 @@ class EngineProcessor extends AudioWorkletProcessor {
 
     // 3) Synth (mono).
     this.synth?.render(mono);
+    this.drums?.render(mono);
 
     // 4) Latency-test click (mono).
     if (this.clickRemaining > 0) {

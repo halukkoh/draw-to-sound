@@ -10,6 +10,7 @@ import { runCalibrationFlow } from "./calibrationFlow";
 import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarker";
 import { GesturePipeline, DEFAULT_PIPELINE, type HandView, type HandInput } from "../vision/pipeline";
 import { PitchLanes } from "../vision/pitchLanes";
+import { DRUM_PADS, PAD_ROW_SPLIT } from "../vision/airDrum";
 import { Rolling, fmt } from "./stats";
 import { RadialMenu } from "./radialMenu";
 import { INSTRUMENTS, instrumentById, type InstrumentDef } from "../instruments/registry";
@@ -47,13 +48,16 @@ const INSTRUMENT_KEY = "dts.instrument.v1";
 let instrument: InstrumentDef = INSTRUMENTS[0];
 const menu = new RadialMenu(INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })));
 
-/** Switches the playing instrument (radial menu, panel buttons or keys 1–6). */
+/** Pad flash times, [row][col] → performance.now() of the last hit. */
+const padHits = [[0, 0, 0], [0, 0, 0]];
+
+/** Switches the playing instrument (radial menu, panel buttons or keys 1–8). */
 function selectInstrument(id: string) {
   const def = instrumentById(id);
   if (!def || !engine) return;
   instrument = def;
-  engine.selectInstrument(def.kind, def.preset);
-  applySettings({ pitchMode: def.pitchMode });
+  engine.selectInstrument(def.kind, def.kind === "drums" ? def.kit : def.preset);
+  applySettings({ pitchMode: def.pitchMode, mode: def.kind === "drums" ? "drums" : "notes" });
   localStorage.setItem(INSTRUMENT_KEY, def.id);
   document.querySelectorAll<HTMLButtonElement>("#instruments button").forEach((b) => b.classList.toggle("on", b.dataset.id === def.id));
 }
@@ -283,7 +287,8 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
   const now = performance.now();
   for (const h of v) {
     const tr = trails.get(h.id) ?? [];
-    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" && !h.silent });
+    if (h.hit) padHits[h.hit.row][h.hit.col] = now;
+    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: instrument.kind === "drums" ? h.phase !== "GRACE" && !h.silent : h.phase === "ENGAGED" && !h.silent });
     while (tr.length && now - tr[0].t > TRAIL_MS) tr.shift();
     trails.set(h.id, tr);
   }
@@ -425,24 +430,8 @@ function draw() {
   ctx2d.drawImage(video, 0, 0, w, h);
   ctx2d.restore();
 
-  // pitch lanes
-  const cfg = lanesForDrawing.cfg;
-  const engaged = views.some((v) => v.phase === "ENGAGED");
-  ctx2d.font = `${11 * dpr}px system-ui`;
-  for (let i = 0; i <= cfg.lanes; i++) {
-    const y = (cfg.bottom - (i / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
-    ctx2d.strokeStyle = `rgba(143,211,255,${engaged ? 0.25 : 0.08})`;
-    ctx2d.beginPath();
-    ctx2d.moveTo(0, y);
-    ctx2d.lineTo(w, y);
-    ctx2d.stroke();
-    if (i < cfg.lanes) {
-      ctx2d.fillStyle = "rgba(200,220,255,0.6)";
-      const mid = (cfg.bottom - ((i + 0.5) / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
-      const midi = cfg.rootMidi + Math.floor(i / 5) * 12 + [0, 2, 4, 7, 9][i % 5];
-      ctx2d.fillText(noteName(midi), 8 * dpr, mid + 4);
-    }
-  }
+  if (instrument.kind === "drums") drawPads(w, h);
+  else drawLanes(w, h);
 
   // trails: additive neon ribbon — wide soft glow pass + thin bright core (Faz 1 görsel iz)
   const now = performance.now();
@@ -502,6 +491,54 @@ function draw() {
   }
   stats.drawMs.push(performance.now() - t0);
   requestAnimationFrame(draw);
+}
+
+function drawLanes(w: number, h: number) {
+  const cfg = lanesForDrawing.cfg;
+
+  const engaged = views.some((v) => v.phase === "ENGAGED");
+  ctx2d.font = `${11 * dpr}px system-ui`;
+  for (let i = 0; i <= cfg.lanes; i++) {
+    const y = (cfg.bottom - (i / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
+    ctx2d.strokeStyle = `rgba(143,211,255,${engaged ? 0.25 : 0.08})`;
+    ctx2d.beginPath();
+    ctx2d.moveTo(0, y);
+    ctx2d.lineTo(w, y);
+    ctx2d.stroke();
+    if (i < cfg.lanes) {
+      ctx2d.fillStyle = "rgba(200,220,255,0.6)";
+      const mid = (cfg.bottom - ((i + 0.5) / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
+      const midi = cfg.rootMidi + Math.floor(i / 5) * 12 + [0, 2, 4, 7, 9][i % 5];
+      ctx2d.fillText(noteName(midi), 8 * dpr, mid + 4);
+    }
+  }
+}
+
+/** Drum mode: 2 × 3 pad grid; a pad lights up for 150 ms after a strike. */
+function drawPads(w: number, h: number) {
+  const right = DEFAULT_PIPELINE.menuZoneX * w;
+  const now = performance.now();
+  ctx2d.save();
+  ctx2d.textAlign = "center";
+  DRUM_PADS.forEach((row, r) =>
+    row.forEach((pad, c) => {
+      const x0 = (c / 3) * right, x1 = ((c + 1) / 3) * right;
+      const y0 = r === 0 ? 0 : PAD_ROW_SPLIT * h, y1 = r === 0 ? PAD_ROW_SPLIT * h : h;
+      const glow = Math.max(0, 1 - (now - padHits[r][c]) / 150);
+      const pad8 = 8 * dpr;
+      ctx2d.fillStyle = `hsla(${instrument.hue + c * 25}, 90%, 55%, ${0.06 + 0.45 * glow})`;
+      ctx2d.strokeStyle = `rgba(255,255,255,${0.15 + 0.6 * glow})`;
+      ctx2d.lineWidth = 2 * dpr;
+      ctx2d.beginPath();
+      ctx2d.roundRect(x0 + pad8, y0 + pad8, x1 - x0 - 2 * pad8, y1 - y0 - 2 * pad8, 14 * dpr);
+      ctx2d.fill();
+      ctx2d.stroke();
+      ctx2d.fillStyle = `rgba(230,240,255,${0.5 + 0.5 * glow})`;
+      ctx2d.font = `600 ${16 * dpr}px system-ui`;
+      ctx2d.fillText(pad.name, (x0 + x1) / 2, y1 - 22 * dpr);
+    }),
+  );
+  ctx2d.restore();
 }
 
 /** Right-edge menu handle, dwell ring and the open radial menu. */

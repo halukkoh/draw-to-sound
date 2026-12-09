@@ -8,6 +8,7 @@ import { computeHandFeatures, type Pt } from "./handFeatures";
 import { HandStateMachine, DEFAULT_HAND_STATE, type HandPhase, type HandStateConfig } from "./handState";
 import { PitchLanes, DEFAULT_LANES, type LaneConfig } from "./pitchLanes";
 import { EV } from "../audio/controlEvents";
+import { AirDrumDetector, padAt } from "./airDrum";
 
 export interface HandInput {
   /** 21 normalised landmarks (x,y in 0..1, image space, already mirrored for display). */
@@ -27,6 +28,8 @@ export interface HandView {
   midi: number | null;
   /** True while a pinch that started in the menu zone is held: it plays nothing (menu gesture). */
   silent: boolean;
+  /** Drum mode: the pad struck on this frame, if any. */
+  hit: { row: number; col: number } | null;
   landmarks: Pt[];
 }
 
@@ -42,6 +45,8 @@ export interface PipelineConfig {
   pitchMode: "restrike" | "glide";
   /** Pinches that start at x > menuZoneX (right screen edge) are reserved for the radial menu. */
   menuZoneX: number;
+  /** notes: pinch plays scale lanes; drums: downward strikes hit pads (no pinch needed). */
+  mode: "notes" | "drums";
 }
 
 export const DEFAULT_PIPELINE: PipelineConfig = {
@@ -52,6 +57,7 @@ export const DEFAULT_PIPELINE: PipelineConfig = {
   predictMs: 30,
   pitchMode: "restrike",
   menuZoneX: 0.9,
+  mode: "notes",
 };
 
 export type ControlEvent = [type: number, id: number, a: number, b: number];
@@ -63,6 +69,12 @@ interface HandSlot {
   lanes: PitchLanes;
   midi: number | null;
   silent: boolean;
+  drum: AirDrumDetector;
+  /** Raw fingertip y and its lightly smoothed speed for strike detection (the One Euro
+   *  derivative is filtered at 1 Hz, far too slow for a drum hit). */
+  rawY: number;
+  rawT: number;
+  vyFast: number;
   lastSeen: number;
   lastTip: Pt;
   handedness: string;
@@ -89,6 +101,7 @@ export class GesturePipeline {
       lanes,
       ...(s.predictMs !== undefined ? { predictMs: s.predictMs } : {}),
       ...(s.pitchMode !== undefined ? { pitchMode: s.pitchMode } : {}),
+      ...(s.mode !== undefined ? { mode: s.mode } : {}),
     });
   }
 
@@ -114,6 +127,10 @@ export class GesturePipeline {
         lanes: new PitchLanes(this.cfg.lanes),
         midi: null,
         silent: false,
+        drum: new AirDrumDetector(),
+        rawY: NaN,
+        rawT: 0,
+        vyFast: 0,
         lastSeen: 0,
         lastTip: { x: 0.5, y: 0.5 },
         handedness: label,
@@ -147,7 +164,25 @@ export class GesturePipeline {
       s.lastTip = predicted;
 
       const ev = s.state.update(pinch, tMs);
-      if (ev?.type === "engage" && predicted.x > this.cfg.menuZoneX) {
+      let hit: HandView["hit"] = null;
+      if (this.cfg.mode === "drums") {
+        // Pinch only matters for the menu; strikes come from downward speed.
+        if (ev?.type === "engage" && predicted.x > this.cfg.menuZoneX) s.silent = true;
+        else if (ev?.type === "release") s.silent = false;
+        const dtRaw = (tMs - s.rawT) / 1000;
+        if (Number.isFinite(s.rawY) && dtRaw > 0 && dtRaw < 0.2) {
+          const vy = (f.indexTip.y - s.rawY) / dtRaw / f.handScale;
+          s.vyFast = s.vyFast * 0.35 + vy * 0.65;
+        } else s.vyFast = 0;
+        s.rawY = f.indexTip.y;
+        s.rawT = tMs;
+        const v = s.drum.update(s.vyFast, tMs);
+        if (v !== null && !s.silent && predicted.x <= this.cfg.menuZoneX) {
+          const p = padAt(predicted.x, predicted.y, this.cfg.menuZoneX);
+          events.push([EV.NOTE_ON, id, p.pad.note, v]);
+          hit = { row: p.row, col: p.col };
+        }
+      } else if (ev?.type === "engage" && predicted.x > this.cfg.menuZoneX) {
         s.silent = true; // menu gesture: no note for this whole pinch
       } else if (ev?.type === "release" && s.silent) {
         s.silent = false;
@@ -174,7 +209,7 @@ export class GesturePipeline {
           s.midi = m;
         }
       }
-      views.push({ id, handedness: label, phase: s.state.phase, tip: predicted, pinch, speed, midi: s.midi, silent: s.silent, landmarks: h.landmarks });
+      views.push({ id, handedness: label, phase: s.state.phase, tip: predicted, pinch, speed, midi: s.midi, silent: s.silent, hit, landmarks: h.landmarks });
     }
 
     // Hands not seen this frame advance their state machines with `null` (grace / release).
@@ -182,16 +217,18 @@ export class GesturePipeline {
       if (seen.has(label)) continue;
       const ev = s.state.update(null, tMs);
       if (ev?.type === "release") {
-        if (!s.silent) events.push([EV.NOTE_OFF, this.ids.get(label)!, 0, 0]);
+        if (!s.silent && this.cfg.mode === "notes") events.push([EV.NOTE_OFF, this.ids.get(label)!, 0, 0]);
         s.silent = false;
         s.midi = null;
       }
       if (ev === null && s.state.phase === "ABSENT") {
+        s.drum.reset();
+        s.rawY = NaN;
         s.tip.reset();
         s.pinch.reset();
       }
       if (s.state.phase === "GRACE") {
-        views.push({ id: this.ids.get(label)!, handedness: label, phase: "GRACE", tip: s.lastTip, pinch: 0, speed: 0, midi: s.midi, silent: s.silent, landmarks: [] });
+        views.push({ id: this.ids.get(label)!, handedness: label, phase: "GRACE", tip: s.lastTip, pinch: 0, speed: 0, midi: s.midi, silent: s.silent, hit: null, landmarks: [] });
       }
     }
     return { events, views };

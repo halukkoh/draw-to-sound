@@ -13,6 +13,7 @@ export interface PipelineSettings {
   lanesTop?: number;
   lanesBottom?: number;
   pitchMode?: "restrike" | "glide";
+  mode?: "notes" | "drums";
 }
 
 export interface FrameTimings {

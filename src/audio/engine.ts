@@ -95,7 +95,7 @@ export class AudioEngine {
   }
 
   /** Switches the engine that answers NOTE_ON. Held notes are released. */
-  selectInstrument(kind: "sampler" | "synth", preset?: unknown): void {
+  selectInstrument(kind: "sampler" | "synth" | "drums", preset?: unknown): void {
     this.node?.port.postMessage({ type: "select", kind, preset });
   }
 
