@@ -1,0 +1,327 @@
+/**
+ * Phase 0 lab page: runs spikes S1 (hand tracking), S2 (control queue →
+ * AudioWorklet) and S3 (latency measurement aids) together and shows live numbers.
+ */
+import { AudioEngine } from "../audio/engine";
+import { EV, nowAbsMs } from "../audio/controlEvents";
+import type { FromWorker, FrameTimings, ToWorker } from "../vision/messages";
+import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarker";
+import { GesturePipeline, DEFAULT_PIPELINE, type HandView, type HandInput } from "../vision/pipeline";
+import { PitchLanes } from "../vision/pitchLanes";
+import { Rolling, fmt } from "./stats";
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const video = $<HTMLVideoElement>("video");
+const canvas = $<HTMLCanvasElement>("overlay");
+const ctx2d = canvas.getContext("2d")!;
+const flashEl = $<HTMLDivElement>("flash");
+
+const WASM_BASE = new URL("/mediapipe/wasm", location.href).toString();
+
+const stats = {
+  cameraFps: new Rolling(120),
+  inferenceMs: new Rolling(),
+  pipelineMs: new Rolling(),
+  captureToEventsMs: new Rolling(),
+  queueMs: new Rolling(),
+};
+let lastFrameAt = 0;
+let delegateInUse = "";
+let whereInUse = "";
+let views: HandView[] = [];
+const trails = new Map<number, { x: number; y: number; t: number; on: boolean }[]>();
+const lanesForDrawing = new PitchLanes(DEFAULT_PIPELINE.lanes);
+
+let engine: AudioEngine;
+let worker: Worker | null = null;
+let inFlight = false;
+
+// ---------- start ----------
+$<HTMLButtonElement>("start").onclick = async () => {
+  const errEl = $("start-error");
+  errEl.textContent = "";
+  try {
+    const where = $<HTMLSelectElement>("opt-where").value as "worker" | "main";
+    const delegate = $<HTMLSelectElement>("opt-delegate").value as "GPU" | "CPU";
+    const fps = Number($<HTMLSelectElement>("opt-fps").value);
+
+    engine = new AudioEngine();
+    await engine.start(); // inside the click handler → satisfies autoplay policy
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: fps }, facingMode: "user" },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    if (where === "worker") await startWorker(delegate);
+    else await startMainThread(delegate);
+    whereInUse = where;
+
+    $("start-screen").remove();
+    $("panel").hidden = false;
+    bindControls();
+    requestAnimationFrame(draw);
+    setInterval(renderStats, 250);
+  } catch (err) {
+    errEl.textContent = err instanceof Error ? err.message : String(err);
+  }
+};
+
+// ---------- S1: worker path ----------
+async function startWorker(delegate: "GPU" | "CPU") {
+  worker = new Worker(new URL("../vision/vision.worker.ts", import.meta.url), { type: "module" });
+  await new Promise<void>((resolve, reject) => {
+    worker!.onmessage = (e: MessageEvent<FromWorker>) => {
+      const m = e.data;
+      if (m.type === "ready") {
+        delegateInUse = m.delegate;
+        resolve();
+      } else if (m.type === "error") reject(new Error(m.message));
+      else if (m.type === "result") onResult(m.views, m.timings, m.eventCount);
+    };
+    const init: ToWorker = { type: "init", wasmBase: WASM_BASE, modelUrl: DEFAULT_MODEL_URL, delegate, ring: engine.ring.buffer as SharedArrayBuffer };
+    worker!.postMessage(init);
+  });
+  worker.onmessage = (e: MessageEvent<FromWorker>) => {
+    const m = e.data;
+    if (m.type === "result") onResult(m.views, m.timings, m.eventCount);
+    else if (m.type === "error") {
+      inFlight = false;
+      console.error("[vision worker]", m.message);
+    }
+  };
+  pumpFrames(async (bitmap, tMs, captureAbsMs) => {
+    const msg: ToWorker = { type: "frame", bitmap, tMs, captureAbsMs };
+    worker!.postMessage(msg, [bitmap]);
+  });
+}
+
+// ---------- S1: main-thread fallback ----------
+async function startMainThread(delegate: "GPU" | "CPU") {
+  const landmarker = await createHandLandmarker({ wasmBase: WASM_BASE, modelUrl: DEFAULT_MODEL_URL, delegate });
+  delegateInUse = delegate;
+  const pipeline = new GesturePipeline(DEFAULT_PIPELINE);
+  let lastTs = -1;
+  pumpFrames(async (bitmap, tMs, captureAbsMs) => {
+    const receivedAbsMs = nowAbsMs();
+    const ts = tMs <= lastTs ? lastTs + 1 : tMs;
+    lastTs = ts;
+    const t0 = performance.now();
+    const res = landmarker.detectForVideo(bitmap, ts);
+    const t1 = performance.now();
+    bitmap.close();
+    const hands: HandInput[] = res.landmarks.map((lm, i) => ({
+      landmarks: lm.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z })),
+      handedness: res.handedness[i]?.[0]?.categoryName === "Left" ? "Right" : "Left",
+      score: res.handedness[i]?.[0]?.score ?? 0,
+    }));
+    const out = pipeline.process(hands, ts);
+    for (const ev of out.events) engine.send(ev[0], ev[1], ev[2], ev[3]);
+    const t2 = performance.now();
+    onResult(out.views, { captureAbsMs, receivedAbsMs, inferenceMs: t1 - t0, pipelineMs: t2 - t1, doneAbsMs: nowAbsMs() }, out.events.length);
+  });
+}
+
+/** Grabs camera frames with requestVideoFrameCallback; drops frames while one is in flight (no queue build-up). */
+function pumpFrames(send: (bitmap: ImageBitmap, tMs: number, captureAbsMs: number) => Promise<void>) {
+  const onFrame = async (now: number, meta: VideoFrameCallbackMetadata) => {
+    if (lastFrameAt) stats.cameraFps.push(1000 / (now - lastFrameAt));
+    lastFrameAt = now;
+    if (!inFlight) {
+      inFlight = true;
+      const captureRel = meta.captureTime ?? meta.expectedDisplayTime ?? now;
+      const bitmap = await createImageBitmap(video, { resizeWidth: 640, resizeHeight: Math.round((640 * video.videoHeight) / video.videoWidth) });
+      await send(bitmap, meta.mediaTime * 1000, performance.timeOrigin + captureRel);
+    }
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+}
+
+function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
+  inFlight = false;
+  views = v;
+  stats.inferenceMs.push(t.inferenceMs);
+  stats.pipelineMs.push(t.pipelineMs);
+  stats.captureToEventsMs.push(t.doneAbsMs - t.captureAbsMs);
+  const now = performance.now();
+  for (const h of v) {
+    const tr = trails.get(h.id) ?? [];
+    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" });
+    while (tr.length && now - tr[0].t > 1200) tr.shift();
+    trails.set(h.id, tr);
+  }
+  if (eventCount > 0 && flashMode && v.some((h) => h.phase === "ENGAGED")) flash();
+}
+
+// ---------- S3: latency aids ----------
+let flashMode = false;
+function flash() {
+  flashEl.classList.add("on");
+  setTimeout(() => flashEl.classList.remove("on"), 60);
+}
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" && engine) {
+    e.preventDefault();
+    engine.click();
+    flash();
+  }
+});
+
+// ---------- controls ----------
+function bindControls() {
+  const send = (m: ToWorker) => worker?.postMessage(m);
+  const predict = $<HTMLInputElement>("predict");
+  const on = $<HTMLInputElement>("pinch-on");
+  const off = $<HTMLInputElement>("pinch-off");
+  const update = () => {
+    $("predict-v").textContent = predict.value;
+    $("pinch-on-v").textContent = (Number(on.value) / 100).toFixed(2);
+    $("pinch-off-v").textContent = (Number(off.value) / 100).toFixed(2);
+    send({ type: "configure", predictMs: Number(predict.value), pinchOn: Number(on.value) / 100, pinchOff: Number(off.value) / 100 });
+  };
+  for (const el of [predict, on, off]) el.oninput = update;
+  $<HTMLInputElement>("flash-mode").onchange = (e) => (flashMode = (e.target as HTMLInputElement).checked);
+  $<HTMLButtonElement>("report").onclick = downloadReport;
+}
+
+function audioQueue() {
+  const s = engine.stats();
+  stats.queueMs.pushAll(s.queueLatencyMs);
+  return s;
+}
+
+function renderStats() {
+  const a = audioQueue();
+  const out = a.baseLatencyMs + a.outputLatencyMs;
+  const est50 = stats.captureToEventsMs.percentile(50) + stats.queueMs.percentile(50) + out;
+  const est95 = stats.captureToEventsMs.percentile(95) + stats.queueMs.percentile(95) + out;
+  const rows: [string, string][] = [
+    ["Çıkarım yeri / delegate", `${whereInUse} / ${delegateInUse}`],
+    ["Kamera fps", fmt(stats.cameraFps.percentile(50), 0)],
+    ["Çıkarım ms (p50 / p95)", `${fmt(stats.inferenceMs.percentile(50))} / ${fmt(stats.inferenceMs.percentile(95))}`],
+    ["Jest pipeline ms (p50)", fmt(stats.pipelineMs.percentile(50), 2)],
+    ["Yakalama → olay ms (p50 / p95)", `${fmt(stats.captureToEventsMs.percentile(50))} / ${fmt(stats.captureToEventsMs.percentile(95))}`],
+    ["Kuyruk → worklet ms (p50 / p95)", `${fmt(stats.queueMs.percentile(50))} / ${fmt(stats.queueMs.percentile(95))}`],
+    ["Ses çıkışı ms (base + output)", `${fmt(a.baseLatencyMs)} + ${fmt(a.outputLatencyMs)}`],
+    ["Tahmini toplam ms (p50 / p95)", `${fmt(est50, 0)} / ${fmt(est95, 0)}`],
+    ["Not", "Kamera sensör gecikmesi bu toplama dahil değil; 240 fps video ile ölçün (docs/09 §3)."],
+  ];
+  $("stats").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+}
+
+function downloadReport() {
+  const a = engine.stats();
+  const report = {
+    createdAt: new Date().toISOString(),
+    userAgent: navigator.userAgent,
+    where: whereInUse,
+    delegate: delegateInUse,
+    video: { width: video.videoWidth, height: video.videoHeight },
+    audio: { sampleRate: a.sampleRate, baseLatencyMs: a.baseLatencyMs, outputLatencyMs: a.outputLatencyMs },
+    samples: {
+      cameraFps: stats.cameraFps.all(),
+      inferenceMs: stats.inferenceMs.all(),
+      pipelineMs: stats.pipelineMs.all(),
+      captureToEventsMs: stats.captureToEventsMs.all(),
+      queueMs: stats.queueMs.all(),
+    },
+  };
+  const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `dts-latency-${Date.now()}.json`;
+  link.click();
+}
+
+// ---------- rendering ----------
+const HAND_EDGES = [
+  [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const noteName = (m: number) => `${NOTE_NAMES[m % 12]}${Math.floor(m / 12) - 1}`;
+
+function draw() {
+  const w = (canvas.width = canvas.clientWidth * devicePixelRatio);
+  const h = (canvas.height = canvas.clientHeight * devicePixelRatio);
+  ctx2d.save();
+  // mirrored, dimmed camera
+  ctx2d.translate(w, 0);
+  ctx2d.scale(-1, 1);
+  ctx2d.globalAlpha = 0.45;
+  ctx2d.drawImage(video, 0, 0, w, h);
+  ctx2d.restore();
+
+  // pitch lanes
+  const cfg = lanesForDrawing.cfg;
+  const engaged = views.some((v) => v.phase === "ENGAGED");
+  ctx2d.font = `${11 * devicePixelRatio}px system-ui`;
+  for (let i = 0; i <= cfg.lanes; i++) {
+    const y = (cfg.bottom - (i / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
+    ctx2d.strokeStyle = `rgba(143,211,255,${engaged ? 0.25 : 0.08})`;
+    ctx2d.beginPath();
+    ctx2d.moveTo(0, y);
+    ctx2d.lineTo(w, y);
+    ctx2d.stroke();
+    if (i < cfg.lanes) {
+      ctx2d.fillStyle = "rgba(200,220,255,0.6)";
+      const mid = (cfg.bottom - ((i + 0.5) / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
+      const midi = cfg.rootMidi + Math.floor(i / 5) * 12 + [0, 2, 4, 7, 9][i % 5];
+      ctx2d.fillText(noteName(midi), 8 * devicePixelRatio, mid + 4);
+    }
+  }
+
+  // trails
+  const now = performance.now();
+  for (const tr of trails.values()) {
+    for (let i = 1; i < tr.length; i++) {
+      const a = tr[i - 1], b = tr[i];
+      const life = 1 - (now - b.t) / 1200;
+      if (life <= 0) continue;
+      ctx2d.strokeStyle = b.on ? `rgba(120,220,255,${life})` : `rgba(255,255,255,${life * 0.25})`;
+      ctx2d.lineWidth = (b.on ? 10 : 3) * devicePixelRatio * life;
+      ctx2d.lineCap = "round";
+      ctx2d.beginPath();
+      ctx2d.moveTo(a.x * w, a.y * h);
+      ctx2d.lineTo(b.x * w, b.y * h);
+      ctx2d.stroke();
+    }
+  }
+
+  // skeletons + cursors
+  for (const v of views) {
+    if (v.landmarks.length) {
+      ctx2d.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx2d.lineWidth = 2 * devicePixelRatio;
+      for (const [i, j] of HAND_EDGES) {
+        ctx2d.beginPath();
+        ctx2d.moveTo(v.landmarks[i].x * w, v.landmarks[i].y * h);
+        ctx2d.lineTo(v.landmarks[j].x * w, v.landmarks[j].y * h);
+        ctx2d.stroke();
+      }
+    }
+    const x = v.tip.x * w, y = v.tip.y * h, r = 14 * devicePixelRatio;
+    ctx2d.beginPath();
+    ctx2d.arc(x, y, r, 0, Math.PI * 2);
+    if (v.phase === "ENGAGED") {
+      ctx2d.fillStyle = "rgba(120,220,255,0.9)";
+      ctx2d.fill();
+      if (v.midi !== null) {
+        ctx2d.fillStyle = "#fff";
+        ctx2d.fillText(noteName(v.midi), x + r + 6, y + 4);
+      }
+    } else {
+      ctx2d.setLineDash(v.phase === "GRACE" ? [4, 4] : []);
+      ctx2d.strokeStyle = "rgba(255,255,255,0.8)";
+      ctx2d.stroke();
+      ctx2d.setLineDash([]);
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+// Exposed for console debugging.
+Object.assign(window, { dts: { get engine() { return engine; }, EV } });
