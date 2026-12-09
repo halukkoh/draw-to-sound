@@ -34,4 +34,20 @@ Ekran kartı olmayan bir sunucuda, Chrome'un sahte kamerasıyla 9 Aralık 2026'd
 | Worker + GPU delegate | Çalışıyor. Model yüklendi, WebGL2 bağlamı worker içinde açıldı. Kuyruk → worklet ≈ 0,4 ms |
 | Ana thread + CPU | Çalışıyor. Çıkarım ≈ 46 ms (yazılımsal CPU) |
 
-Gerçek donanım ölçümleri bu tabloya eklenecek.
+## Gerçek donanım ölçümü #1 — 9 Aralık 2026
+
+Mac (Chrome 158), dahili kamera 1280×720, worker + GPU delegate, 240 örnek.
+
+| Ölçüm | p50 | p95 |
+|---|---|---|
+| Kamera fps | 30 (60 istendi, kamera desteklemiyor) | — |
+| Çıkarım (`detectForVideo`) | 21,3 ms | 25,1 ms |
+| Jest pipeline | 0,03 ms | 0,06 ms |
+| Yakalama → olay kuyruğa | 26,7 ms | 31,7 ms |
+| Kuyruk → worklet | 2,2 ms | 4,6 ms |
+| Ses çıkışı (base 5,8 + output 16,0) | 21,8 ms | 21,8 ms |
+| **Toplam (sensör hariç)** | **≈ 51 ms** | **≈ 58 ms** |
+
+30 fps kamerada sensör + sürücü gecikmesi tipik olarak 1–2 kare (33–66 ms) eklenir → tahmini uçtan uca **≈ 85–115 ms**. Hedef (p95 ≤ 80 ms) için en büyük kalem kamera tarafı: 60 fps kamera, çıkarım girdisinin küçültülmesi ve hareket tahmini (şu an 30 ms) sonraki adımlar. 240 fps video ölçümüyle doğrulanacak.
+
+**Sonuç:** Worker içinde GPU çıkarımı gerçek donanımda çalışıyor; SharedArrayBuffer → AudioWorklet yolu 5 ms'nin altında. Mimari doğrulandı.
