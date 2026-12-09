@@ -2,52 +2,31 @@
 <html lang="tr">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" href="data:," />
-    <title>Draw to Sound — Faz 0 Lab</title>
-    <link rel="stylesheet" href="/src/lab/lab.css" />
+    <title>Draw to Sound</title>
+    <link rel="stylesheet" href="/src/app/app.css" />
   </head>
   <body>
     <div id="stage">
       <video id="video" playsinline muted></video>
       <canvas id="overlay"></canvas>
-      <div id="flash"></div>
-      <div id="coach" hidden></div>
+      <div id="toast"></div>
+      <button id="gear" title="Ayarlar" hidden>⚙</button>
+      <aside id="drawer" hidden>
+        <label>Tempo <input id="bpm" type="range" min="70" max="140" value="96" /><span id="bpm-v">96</span></label>
+        <label>Kamera <select id="camera"></select></label>
+        <button id="clear-layers">Tüm loop katmanlarını sil</button>
+        <a href="/lab.html">Geliştirici laboratuvarı →</a>
+      </aside>
       <div id="start-screen">
-        <h1>Draw to Sound · Faz 0 Lab</h1>
-        <p>El takibi, ses motoru ve gecikme ölçümü denemeleri.<br />Kamera görüntüsü cihazınızdan çıkmaz.</p>
-        <div class="row">
-          <label>Çıkarım <select id="opt-where"><option value="worker">Worker</option><option value="main">Ana thread</option></select></label>
-          <label>Delegate <select id="opt-delegate"><option>GPU</option><option>CPU</option></select></label>
-          <label>Kamera fps <select id="opt-fps"><option>60</option><option>30</option></select></label>
-        </div>
+        <h1>Draw to Sound</h1>
+        <p>Elini kameraya göster, müzik kendiliğinden başlasın.</p>
         <button id="start">Başla</button>
-        <p class="hint">Başparmak ve işaret parmağını birleştir (pinch) → nota çalar. Eli yukarı-aşağı gezdir → perde değişir.</p>
+        <p class="hint">Kamera görüntüsü cihazından çıkmaz.</p>
         <p id="start-error" class="error"></p>
       </div>
     </div>
-    <aside id="panel" hidden>
-      <h2>Ölçümler</h2>
-      <table id="stats"></table>
-      <h2>Ayarlar</h2>
-      <label>Tempo (BPM) <input id="bpm" type="range" min="70" max="150" value="100" /><span id="bpm-v">100</span></label>
-      <label>Tahmin (ms) <input id="predict" type="range" min="0" max="50" value="30" /><span id="predict-v">30</span></label>
-      <label>Pinch aç <input id="pinch-on" type="range" min="10" max="40" value="25" /><span id="pinch-on-v">0.25</span></label>
-      <label>Pinch kapa <input id="pinch-off" type="range" min="20" max="60" value="40" /><span id="pinch-off-v">0.40</span></label>
-      <div id="instruments" class="instruments"></div>
-      <h2>Loop</h2>
-      <div class="loop-row">
-        <button id="loop-rec" title="Kısayol: R · Menüde: ● Kayıt">● Kaydet</button>
-        <button id="loop-clear">Temizle</button>
-        <label><input id="loop-metro" type="checkbox" checked /> Metronom</label>
-      </div>
-      <div id="loop-tracks" class="loop-tracks"></div>
-      <label class="row">Kamera <select id="camera"></select></label>
-      <label><input id="flash-mode" type="checkbox" /> Gecikme testi: nota başında ekranı parlat</label>
-      <p class="hint">Boşluk tuşu = tık + parlama (yalnızca ses yolu ölçümü).</p>
-      <button id="recalibrate">Yeniden kalibre et</button>
-      <button id="report">Raporu indir (JSON)</button>
-    </aside>
-    <script type="module" src="/src/lab/main.ts"></script>
+    <script type="module" src="/src/app/main.ts"></script>
   </body>
 </html>

@@ -42,3 +42,4 @@ select, input { font: inherit; }
 .loop-tracks .trk.rec span { color: #ff8a98; }
 .loop-tracks .trk.muted span { opacity: 0.4; text-decoration: line-through; }
 .loop-tracks button { padding: 2px 8px; font-size: 11px; margin: 0; }
+#draw-toggle.on { background: #3b2a6a; border-color: #c9a8ff; }

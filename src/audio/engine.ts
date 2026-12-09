@@ -14,7 +14,16 @@ export interface LoopInfo {
   recId: number | null;
   /** First take: the loop length is still open (ends when record is pressed again). */
   freeRun: boolean;
-  tracks: { id: number; name: string; muted: boolean; events: number }[];
+  tracks: { id: number; name: string; muted: boolean; draw: boolean; events: number }[];
+}
+
+export interface JamInfo {
+  running: boolean;
+  beat: number;
+  chord: number;
+  level: number;
+  layers: string[];
+  pending: number | null;
 }
 
 export interface InstrumentManifest {
@@ -65,6 +74,12 @@ export class AudioEngine {
         const { type: _t, tracks, ...rest } = e.data;
         this.loop = { ...this.loop, ...rest, ...(tracks ? { tracks } : {}) };
         this.onLoop?.(this.loop);
+      }
+      else if (e.data?.type === "jam") {
+        const { type: _t, notice, ...rest } = e.data;
+        this.jam = rest;
+        this.jamAt = performance.now();
+        if (notice) this.onJamNotice?.(notice);
       }
       else if (e.data?.type === "latency") {
         this.queueLatency.push(...e.data.samples);
@@ -122,15 +137,24 @@ export class AudioEngine {
   }
 
   /** Switches the live instrument. Held notes are released; loop tracks keep their own instruments. */
-  selectInstrument(spec: InstrumentSpec): void {
-    this.node?.port.postMessage({ type: "select", spec });
+  selectInstrument(spec: InstrumentSpec, opts: { bass?: boolean } = {}): void {
+    this.node?.port.postMessage({ type: "select", spec, bass: !!opts.bass });
+  }
+
+  /** Latest jam state (zero-click mode) and when it arrived (performance.now()). */
+  jam: JamInfo = { running: false, beat: 0, chord: 0, level: 1, layers: [], pending: null };
+  jamAt = 0;
+  onJamNotice: ((n: string) => void) | null = null;
+
+  jamCommand(action: "enable" | "presence" | "energy" | "capture" | "undo" | "clear", args: Record<string, unknown> = {}): void {
+    this.node?.port.postMessage({ type: "jam", action, ...args });
   }
 
   /** Latest looper state from the audio thread. */
   loop: LoopInfo = { state: "idle", pos: 0, beats: 8, bars: 2, countIn: 0, recId: null, freeRun: false, tracks: [] };
   onLoop: ((l: LoopInfo) => void) | null = null;
 
-  loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome", args: Record<string, unknown> = {}): void {
+  loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome" | "transport" | "draw", args: Record<string, unknown> = {}): void {
     this.node?.port.postMessage({ type: "loop", action, ...args });
   }
 

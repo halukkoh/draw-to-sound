@@ -28,6 +28,8 @@ export interface LoopTrack {
   name: string;
   slot: Slot;
   muted: boolean;
+  /** DRAW-mode track: filled from drawn strokes, one per instrument. */
+  draw: boolean;
   /** [beat, type, id, a, b] × count */
   events: number[];
 }
@@ -142,6 +144,34 @@ export class Looper {
     }
   }
 
+  /** DRAW mode: starts the playhead even before anything is drawn (default 2 bars). */
+  startTransport(): void {
+    if (this.state !== "idle") return;
+    if (this.tracks.length === 0) this.bars = 2;
+    this.state = "playing";
+    this.pos = 0;
+  }
+
+  /**
+   * DRAW mode: adds a converted stroke ([beat, type, id, a, b] …) to the instrument's
+   * draw track, creating it if needed. Returns the track id, or null when all tracks are used.
+   */
+  addDrawEvents(spec: InstrumentSpec, events: number[]): number | null {
+    let t = this.tracks.find((x) => x.draw && x.name === spec.name);
+    if (!t) {
+      if (this.tracks.length >= MAX_TRACKS) return null;
+      const id = this.nextId++;
+      t = { id, name: spec.name, slot: this.makeSlot(spec, id), muted: false, draw: true, events: [] };
+      this.tracks.push(t);
+    }
+    for (let i = 0; i < events.length; i += 5) {
+      const beat = ((events[i] % this.loopBeats) + this.loopBeats) % this.loopBeats;
+      t.events.push(beat, events[i + 1], events[i + 2], events[i + 3], events[i + 4]);
+    }
+    if (this.state === "idle") this.startTransport();
+    return t.id;
+  }
+
   /** Every live event goes through here; it is stored while a take is recording. */
   record(type: number, id: number, a: number, b: number): void {
     if (type === EV.NOTE_ON) this.liveHeld.set(id, [a, b]);
@@ -230,7 +260,7 @@ export class Looper {
     const spec = this.pending!;
     this.pending = null;
     const id = this.nextId++;
-    const track: LoopTrack = { id, name: spec.name, slot: this.makeSlot(spec, id), muted: false, events: [] };
+    const track: LoopTrack = { id, name: spec.name, slot: this.makeSlot(spec, id), muted: false, draw: false, events: [] };
     this.tracks.push(track);
     this.rec = track;
     this.freeRun = this.tracks.length === 1;

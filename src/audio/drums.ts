@@ -242,6 +242,11 @@ export class GrooveSequencer {
     this.level = l;
   }
 
+  /** A crash on the next downbeat (phrase start). */
+  crash(): void {
+    this.crashNext = true;
+  }
+
   /** Release: the bar plays to its end, then the groove stops. */
   release(): void {
     if (this.playing) this.stopAtBarEnd = true;

@@ -14,7 +14,14 @@ export const EV = {
   EXPRESSION: 4, // a = 0..1
   CLICK: 5, // latency-test click, a = gain
   ALL_OFF: 6,
+  GESTURE: 7, // a = GESTURE_FIST | GESTURE_WAVE
 } as const;
+
+/** Jam mode: lanes the hand plays (lane numbers on the wire; the engine maps them to chord notes). */
+export const JAM_LANES = 7;
+
+export const GESTURE_FIST = 1;
+export const GESTURE_WAVE = 2;
 
 /** Absolute wall-clock ms, comparable across window, worker and worklet-owning thread. */
 export function nowAbsMs(): number {
