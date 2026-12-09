@@ -42,7 +42,12 @@ export interface PipelineConfig {
   pitchMode: "restrike" | "glide";
   /** Pinches that start at x > menuZoneX (right screen edge) are reserved for the radial menu. */
   menuZoneX: number;
+  /** notes: lanes are scale notes; groove: lanes are drum-groove intensity levels (NOTE_ON/PITCH carry the level). */
+  mode: "notes" | "groove";
 }
+
+/** Number of groove intensity levels (bands on screen in groove mode). */
+export const GROOVE_LEVELS = 6;
 
 export const DEFAULT_PIPELINE: PipelineConfig = {
   oneEuro: DEFAULT_ONE_EURO,
@@ -52,6 +57,7 @@ export const DEFAULT_PIPELINE: PipelineConfig = {
   predictMs: 30,
   pitchMode: "restrike",
   menuZoneX: 0.9,
+  mode: "notes",
 };
 
 export type ControlEvent = [type: number, id: number, a: number, b: number];
@@ -61,6 +67,7 @@ interface HandSlot {
   pinch: OneEuroFilter;
   state: HandStateMachine;
   lanes: PitchLanes;
+  levels: PitchLanes;
   midi: number | null;
   silent: boolean;
   lastSeen: number;
@@ -89,6 +96,7 @@ export class GesturePipeline {
       lanes,
       ...(s.predictMs !== undefined ? { predictMs: s.predictMs } : {}),
       ...(s.pitchMode !== undefined ? { pitchMode: s.pitchMode } : {}),
+      ...(s.mode !== undefined ? { mode: s.mode } : {}),
     });
   }
 
@@ -101,6 +109,7 @@ export class GesturePipeline {
     for (const s of this.slots.values()) {
       s.state.setConfig(this.cfg.hand);
       s.lanes.cfg = this.cfg.lanes;
+      s.levels.cfg = { ...this.cfg.lanes, lanes: GROOVE_LEVELS };
     }
   }
 
@@ -112,6 +121,7 @@ export class GesturePipeline {
         pinch: new OneEuroFilter({ ...this.cfg.oneEuro, minCutoff: 3 }),
         state: new HandStateMachine(this.cfg.hand),
         lanes: new PitchLanes(this.cfg.lanes),
+        levels: new PitchLanes({ ...this.cfg.lanes, lanes: GROOVE_LEVELS }),
         midi: null,
         silent: false,
         lastSeen: 0,
@@ -122,6 +132,11 @@ export class GesturePipeline {
       this.ids.set(label, this.nextId++);
     }
     return s;
+  }
+
+  /** MIDI note (notes mode) or groove level 0..GROOVE_LEVELS-1 (groove mode) under the fingertip. */
+  private pitchAt(s: HandSlot, y: number): number {
+    return this.cfg.mode === "groove" ? s.levels.lane(y) : s.lanes.midi(y);
   }
 
   /** Processes one camera frame. Returns control events for the audio engine and a view model for rendering. */
@@ -155,16 +170,17 @@ export class GesturePipeline {
         // still holding the menu pinch
       } else if (ev?.type === "engage") {
         s.lanes.reset();
-        s.midi = s.lanes.midi(predicted.y);
+        s.levels.reset();
+        s.midi = this.pitchAt(s, predicted.y);
         const velocity = Math.min(1, 0.25 + speed / this.cfg.fullVelocitySpeed);
         events.push([EV.NOTE_ON, id, s.midi, velocity]);
       } else if (ev?.type === "release") {
         events.push([EV.NOTE_OFF, id, 0, 0]);
         s.midi = null;
       } else if (s.state.phase === "ENGAGED") {
-        const m = s.lanes.midi(predicted.y);
+        const m = this.pitchAt(s, predicted.y);
         if (m !== s.midi) {
-          if (this.cfg.pitchMode === "glide") {
+          if (this.cfg.pitchMode === "glide" || this.cfg.mode === "groove") {
             events.push([EV.PITCH, id, m, 0]);
           } else {
             // Scale-locked re-strike (piano-like).

@@ -88,3 +88,23 @@ describe("GesturePipeline menu zone and glide", () => {
     expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(0);
   });
 });
+
+describe("GesturePipeline groove mode", () => {
+  it("pinch starts the groove at the band's level and moving changes the level (no re-strike)", () => {
+    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, mode: "groove" });
+    const ev: number[][] = [];
+    let t = 0;
+    const step = (y: number, d: number) => ev.push(...p.process([{ landmarks: hand(0.5, y, d), handedness: "Right", score: 1 }], (t += 33)).events);
+    for (let i = 0; i < 5; i++) step(0.8, 0.08);
+    for (let i = 0; i < 5; i++) step(0.8, 0.005);
+    for (let i = 0; i < 40; i++) step(0.8 - i * 0.017, 0.005);
+    for (let i = 0; i < 5; i++) step(0.12, 0.08);
+    const ons = ev.filter((e) => e[0] === EV.NOTE_ON);
+    expect(ons).toHaveLength(1);
+    expect(ons[0][2]).toBe(0);
+    const levels = ev.filter((e) => e[0] === EV.PITCH).map((e) => e[2]);
+    expect(levels.length).toBeGreaterThan(2);
+    expect(Math.max(...levels)).toBe(5);
+    expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(1);
+  });
+});

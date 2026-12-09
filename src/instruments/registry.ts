@@ -3,17 +3,19 @@
  * sampler plus synthesised instruments (spec 05: Keys + Electronic categories).
  */
 import type { SynthPreset } from "../audio/synth";
+import type { DrumKit } from "../audio/drums";
 
 export type PitchMode = "restrike" | "glide";
 
 export interface InstrumentDef {
   id: string;
   name: string;
-  category: "Keys" | "Electronic";
-  kind: "sampler" | "synth";
+  category: "Keys" | "Electronic" | "Drums";
+  kind: "sampler" | "synth" | "drums";
   /** sampler: folder under /instruments. */
   sampleDir?: string;
   preset?: SynthPreset;
+  kit?: DrumKit;
   /** restrike: each new lane re-strikes the note; glide: the held note slides to the new pitch. */
   pitchMode: PitchMode;
   /** Trail / menu hue. */
@@ -50,6 +52,28 @@ export const INSTRUMENTS: InstrumentDef[] = [
   {
     id: "fm-bell", name: "FM Bell", category: "Electronic", kind: "synth", pitchMode: "restrike", hue: 175,
     preset: { engine: "fm", fmRatio: 3.5, fmIndex: 4, fmDecay: 1.4, amp: { a: 0.001, d: 3, s: 0, r: 1.4 }, glideSec: 0, transpose: 12, gain: 0.22 },
+  },
+  {
+    id: "electronic-kit", name: "Elektronik Davul", category: "Drums", kind: "drums", pitchMode: "restrike", hue: 15,
+    kit: {
+      kick: { f0: 130, f1: 46, pitchDecay: 0.06, decay: 0.55, click: 0.3 },
+      snare: { tone: 190, toneDecay: 0.06, noiseDecay: 0.16, noiseMix: 0.65 },
+      hihat: { decay: 0.045, cutoff: 7000 },
+      tom: { f0: 260, f1: 150, decay: 0.3 },
+      crash: { decay: 1.1, metal: 0.45 },
+      gain: 0.75,
+    },
+  },
+  {
+    id: "punch-kit", name: "Punch Davul", category: "Drums", kind: "drums", pitchMode: "restrike", hue: 0,
+    kit: {
+      kick: { f0: 190, f1: 55, pitchDecay: 0.03, decay: 0.24, click: 0.7 },
+      snare: { tone: 220, toneDecay: 0.04, noiseDecay: 0.12, noiseMix: 0.8 },
+      hihat: { decay: 0.03, cutoff: 8500 },
+      tom: { f0: 300, f1: 170, decay: 0.2 },
+      crash: { decay: 0.8, metal: 0.3 },
+      gain: 0.8,
+    },
   },
 ];
 

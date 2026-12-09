@@ -46,7 +46,8 @@ export class AudioEngine {
     this.node = new AudioWorkletNode(this.ctx, "dts-engine", { outputChannelCount: [2] });
     this.node.port.postMessage({ type: "ring", sab: this.ring.buffer });
     this.node.port.onmessage = (e) => {
-      if (e.data?.type === "latency") {
+      if (e.data?.type === "step") this.onStep?.(e.data.step, e.data.level);
+      else if (e.data?.type === "latency") {
         this.queueLatency.push(...e.data.samples);
         if (this.queueLatency.length > 500) this.queueLatency.splice(0, this.queueLatency.length - 500);
       }
@@ -94,8 +95,15 @@ export class AudioEngine {
     return this.ring.push([type, id, a, b, nowAbsMs()]);
   }
 
+  /** Groove sequencer step callback (drums). */
+  onStep: ((step: number, level: number) => void) | null = null;
+
+  setBpm(bpm: number): void {
+    this.node?.port.postMessage({ type: "bpm", bpm });
+  }
+
   /** Switches the engine that answers NOTE_ON. Held notes are released. */
-  selectInstrument(kind: "sampler" | "synth", preset?: unknown): void {
+  selectInstrument(kind: "sampler" | "synth" | "drums", preset?: unknown): void {
     this.node?.port.postMessage({ type: "select", kind, preset });
   }
 
