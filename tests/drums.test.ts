@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DrumSynth, GM } from "../src/audio/drums";
-import { AirDrumDetector, padAt } from "../src/vision/airDrum";
+import { DrumSynth, GM, GrooveSequencer, GROOVES } from "../src/audio/drums";
 import { INSTRUMENTS } from "../src/instruments/registry";
 
 const SR = 48000;
@@ -36,31 +35,52 @@ describe("DrumSynth", () => {
   });
 });
 
-describe("AirDrumDetector", () => {
-  it("fires once per downward swing and re-arms after the hand slows", () => {
-    const d = new AirDrumDetector();
-    const speeds = [0, 2, 6, 10, 12, 8, 3, 1, 0, -2, -4, -1, 0, 3, 7, 11, 6, 1];
-    const hits = speeds.map((v, i) => d.update(v, i * 33)).filter((v) => v !== null);
-    expect(hits).toHaveLength(2);
+describe("GrooveSequencer", () => {
+  const kit = INSTRUMENTS.find((d) => d.kind === "drums")!.kit!;
+  const run = (g: GrooveSequencer, sec: number) => {
+    const out = new Float32Array(128);
+    for (let i = 0; i < (SR * sec) / 128; i++) g.render(out.fill(0));
+  };
+
+  it("first step fires immediately on start and the bar keeps time", () => {
+    const g = new GrooveSequencer(SR, new DrumSynth(SR, kit));
+    g.bpm = 120;
+    g.swing = 0;
+    const steps: number[] = [];
+    g.onStep = (s) => steps.push(s);
+    g.start(2, 1);
+    g.render(new Float32Array(128));
+    expect(steps).toEqual([0]);
+    run(g, 2); // 120 BPM: 16 steps per 2 s bar
+    expect(steps.length).toBeGreaterThanOrEqual(16);
+    expect(steps.length).toBeLessThanOrEqual(18);
   });
 
-  it("ignores slow movement and upward swings", () => {
-    const d = new AirDrumDetector();
-    for (let i = 0; i < 200; i++) expect(d.update(4 * Math.sin(i / 5), i * 33)).toBeNull();
-    for (let i = 0; i < 20; i++) expect(d.update(-12, 7000 + i * 33)).toBeNull();
+  it("level changes take effect; levels up to Coşkulu get busier (Fill is a fill)", () => {
+    const count = (l: number) => Object.values(GROOVES[l]).join("").replace(/\./g, "").length;
+    for (let l = 1; l < GROOVES.length - 1; l++) expect(count(l)).toBeGreaterThanOrEqual(count(l - 1));
+    const g = new GrooveSequencer(SR, new DrumSynth(SR, kit));
+    const levels: number[] = [];
+    g.onStep = (_s, l) => levels.push(l);
+    g.start(0, 1);
+    run(g, 0.3);
+    g.setLevel(4);
+    run(g, 0.3);
+    expect(levels[0]).toBe(0);
+    expect(levels[levels.length - 1]).toBe(4);
   });
 
-  it("maps faster strikes to higher velocity", () => {
-    const a = new AirDrumDetector().update(6, 0)!;
-    const b = new AirDrumDetector().update(16, 0)!;
-    expect(b).toBeGreaterThan(a);
-    expect(b).toBeLessThanOrEqual(1);
-  });
-
-  it("pads: bottom row kick / snare / hi-hat, top row toms + crash", () => {
-    expect(padAt(0.1, 0.8).pad.name).toBe("Kick");
-    expect(padAt(0.45, 0.8).pad.name).toBe("Snare");
-    expect(padAt(0.85, 0.8).pad.name).toBe("Hi-hat");
-    expect(padAt(0.85, 0.2).pad.name).toBe("Crash");
+  it("release finishes the bar, then stops", () => {
+    const g = new GrooveSequencer(SR, new DrumSynth(SR, kit));
+    g.bpm = 120;
+    const steps: number[] = [];
+    g.onStep = (s) => steps.push(s);
+    g.start(1, 1);
+    run(g, 0.5);
+    g.release();
+    expect(g.playing).toBe(true);
+    run(g, 3);
+    expect(g.playing).toBe(false);
+    expect(steps[steps.length - 1]).toBe(15);
   });
 });

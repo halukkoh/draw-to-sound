@@ -9,7 +9,7 @@ import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY } from "./controlEvents";
 import { Sampler } from "./sampler";
 import { Synth, type SynthPreset } from "./synth";
-import { DrumSynth, type DrumKit } from "./drums";
+import { DrumSynth, GrooveSequencer, type DrumKit } from "./drums";
 
 declare const sampleRate: number;
 declare const currentFrame: number;
@@ -56,6 +56,7 @@ class EngineProcessor extends AudioWorkletProcessor {
   private active: "sampler" | "synth" | "drums" = "sampler";
   private synth: Synth | null = null;
   private drums: DrumSynth | null = null;
+  private groove: GrooveSequencer | null = null;
   private R = new Float32Array(128);
   private mono = new Float32Array(128);
 
@@ -77,8 +78,15 @@ class EngineProcessor extends AudioWorkletProcessor {
         } else if (d.kind === "drums") {
           const kit = d.preset as DrumKit;
           if (this.drums) this.drums.setKit(kit);
-          else this.drums = new DrumSynth(sampleRate, kit);
+          else {
+            this.drums = new DrumSynth(sampleRate, kit);
+            this.groove = new GrooveSequencer(sampleRate, this.drums);
+            this.groove.onStep = (step, level) => this.port.postMessage({ type: "step", step, level });
+          }
         }
+      } else if (d?.type === "bpm") {
+        if (this.groove) this.groove.bpm = d.bpm;
+        this.bpm = d.bpm;
       } else if (d?.type === "zone") {
         this.sampler.addZone({ root: d.root, layer: d.layer, sampleRate: d.sampleRate, left: d.left, right: d.right });
       }
@@ -98,7 +106,10 @@ class EngineProcessor extends AudioWorkletProcessor {
     v.gain = 0;
   }
 
+  private bpm = 100;
+
   private allNotesOff() {
+    this.groove?.stop();
     this.sampler.allOff();
     this.synth?.allOff();
     for (const v of this.voices) v.releasing = true;
@@ -112,17 +123,22 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (sentAt > 0) this.latencies.push(arrivalAbsMs - sentAt);
       switch (type) {
         case EV.NOTE_ON:
-          if (this.active === "drums" && this.drums) this.drums.trigger(a, b);
+          if (this.active === "drums" && this.groove) {
+            this.groove.bpm = this.bpm;
+            this.groove.start(a, b);
+          }
           else if (this.active === "synth" && this.synth) this.synth.noteOn(id, a, b);
           else if (!this.sampler.noteOn(id, a, b, this.allLayers)) this.noteOn(id, a, b);
           break;
         case EV.NOTE_OFF:
           this.sampler.noteOff(id);
           this.synth?.noteOff(id);
+          if (this.active === "drums") this.groove?.release();
           for (const v of this.voices) if (v.active && v.id === id) v.releasing = true;
           break;
         case EV.PITCH:
           this.synth?.pitch(id, a);
+          if (this.active === "drums") this.groove?.setLevel(a);
           for (const v of this.voices) if (v.active && v.id === id && !v.releasing) v.targetFreq = midiToHz(a);
           break;
         case EV.EXPRESSION: this.expression = Math.max(0, Math.min(1, a)); break;
@@ -181,7 +197,8 @@ class EngineProcessor extends AudioWorkletProcessor {
 
     // 3) Synth (mono).
     this.synth?.render(mono);
-    this.drums?.render(mono);
+    if (this.groove) this.groove.render(mono);
+    else this.drums?.render(mono);
 
     // 4) Latency-test click (mono).
     if (this.clickRemaining > 0) {

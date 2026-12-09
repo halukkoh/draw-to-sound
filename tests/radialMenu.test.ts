@@ -4,7 +4,7 @@ import type { HandView } from "../src/vision/pipeline";
 
 const items = ["a", "b", "c", "d", "e", "f"].map((id, i) => ({ id, label: id, hue: i * 60 }));
 const view = (x: number, y: number, phase: HandView["phase"], silent: boolean): HandView => ({
-  id: 0, handedness: "Right", phase, tip: { x, y }, pinch: 0, speed: 0, midi: null, silent, hit: null, landmarks: [],
+  id: 0, handedness: "Right", phase, tip: { x, y }, pinch: 0, speed: 0, midi: null, silent, landmarks: [],
 });
 
 describe("RadialMenu", () => {

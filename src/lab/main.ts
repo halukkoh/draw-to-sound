@@ -8,9 +8,9 @@ import type { FromWorker, FrameTimings, PipelineSettings, ToWorker } from "../vi
 import { loadCalibration, saveCalibration, type Calibration } from "../vision/calibration";
 import { runCalibrationFlow } from "./calibrationFlow";
 import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarker";
-import { GesturePipeline, DEFAULT_PIPELINE, type HandView, type HandInput } from "../vision/pipeline";
+import { GesturePipeline, DEFAULT_PIPELINE, GROOVE_LEVELS, type HandView, type HandInput } from "../vision/pipeline";
 import { PitchLanes } from "../vision/pitchLanes";
-import { DRUM_PADS, PAD_ROW_SPLIT } from "../vision/airDrum";
+import { GROOVES, GROOVE_NAMES } from "../audio/drums";
 import { Rolling, fmt } from "./stats";
 import { RadialMenu } from "./radialMenu";
 import { INSTRUMENTS, instrumentById, type InstrumentDef } from "../instruments/registry";
@@ -48,8 +48,10 @@ const INSTRUMENT_KEY = "dts.instrument.v1";
 let instrument: InstrumentDef = INSTRUMENTS[0];
 const menu = new RadialMenu(INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })));
 
-/** Pad flash times, [row][col] → performance.now() of the last hit. */
-const padHits = [[0, 0, 0], [0, 0, 0]];
+/** Groove playhead from the audio thread (drums). */
+let grooveStep = -1;
+let grooveLevel = 0;
+let grooveStepAt = 0;
 
 /** Switches the playing instrument (radial menu, panel buttons or keys 1–8). */
 function selectInstrument(id: string) {
@@ -57,7 +59,7 @@ function selectInstrument(id: string) {
   if (!def || !engine) return;
   instrument = def;
   engine.selectInstrument(def.kind, def.kind === "drums" ? def.kit : def.preset);
-  applySettings({ pitchMode: def.pitchMode, mode: def.kind === "drums" ? "drums" : "notes" });
+  applySettings({ pitchMode: def.pitchMode, mode: def.kind === "drums" ? "groove" : "notes" });
   localStorage.setItem(INSTRUMENT_KEY, def.id);
   document.querySelectorAll<HTMLButtonElement>("#instruments button").forEach((b) => b.classList.toggle("on", b.dataset.id === def.id));
 }
@@ -131,6 +133,11 @@ $<HTMLButtonElement>("start").onclick = async () => {
     $("panel").hidden = false;
     bindControls();
     buildInstrumentButtons();
+    engine.onStep = (step, level) => {
+      grooveStep = step;
+      grooveLevel = level;
+      grooveStepAt = performance.now();
+    };
     selectInstrument(localStorage.getItem(INSTRUMENT_KEY) ?? INSTRUMENTS[0].id);
     await fillCameraList();
     requestAnimationFrame(draw);
@@ -287,8 +294,7 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
   const now = performance.now();
   for (const h of v) {
     const tr = trails.get(h.id) ?? [];
-    if (h.hit) padHits[h.hit.row][h.hit.col] = now;
-    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: instrument.kind === "drums" ? h.phase !== "GRACE" && !h.silent : h.phase === "ENGAGED" && !h.silent });
+    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" && !h.silent });
     while (tr.length && now - tr[0].t > TRAIL_MS) tr.shift();
     trails.set(h.id, tr);
   }
@@ -338,6 +344,11 @@ function bindControls() {
     syncSliders();
   };
   for (const el of [predict, on, off]) el.oninput = update;
+  const bpm = $<HTMLInputElement>("bpm");
+  bpm.oninput = () => {
+    engine.setBpm(Number(bpm.value));
+    $("bpm-v").textContent = bpm.value;
+  };
   $<HTMLButtonElement>("recalibrate").onclick = () => runCalibration();
   $<HTMLInputElement>("flash-mode").onchange = (e) => (flashMode = (e.target as HTMLInputElement).checked);
   $<HTMLButtonElement>("report").onclick = downloadReport;
@@ -430,7 +441,7 @@ function draw() {
   ctx2d.drawImage(video, 0, 0, w, h);
   ctx2d.restore();
 
-  if (instrument.kind === "drums") drawPads(w, h);
+  if (instrument.kind === "drums") drawGroove(w, h);
   else drawLanes(w, h);
 
   // trails: additive neon ribbon — wide soft glow pass + thin bright core (Faz 1 görsel iz)
@@ -514,30 +525,47 @@ function drawLanes(w: number, h: number) {
   }
 }
 
-/** Drum mode: 2 × 3 pad grid; a pad lights up for 150 ms after a strike. */
-function drawPads(w: number, h: number) {
-  const right = DEFAULT_PIPELINE.menuZoneX * w;
-  const now = performance.now();
+/**
+ * Groove mode: the same lane/line view as the melodic instruments, but the bands
+ * are groove intensity levels. A 16-step strip at the top shows the playing bar.
+ */
+function drawGroove(w: number, h: number) {
+  const cfg = lanesForDrawing.cfg;
+  const band = (i: number) => (cfg.bottom - (i / GROOVE_LEVELS) * (cfg.bottom - cfg.top)) * h;
+  const playing = performance.now() - grooveStepAt < 1000;
   ctx2d.save();
-  ctx2d.textAlign = "center";
-  DRUM_PADS.forEach((row, r) =>
-    row.forEach((pad, c) => {
-      const x0 = (c / 3) * right, x1 = ((c + 1) / 3) * right;
-      const y0 = r === 0 ? 0 : PAD_ROW_SPLIT * h, y1 = r === 0 ? PAD_ROW_SPLIT * h : h;
-      const glow = Math.max(0, 1 - (now - padHits[r][c]) / 150);
-      const pad8 = 8 * dpr;
-      ctx2d.fillStyle = `hsla(${instrument.hue + c * 25}, 90%, 55%, ${0.06 + 0.45 * glow})`;
-      ctx2d.strokeStyle = `rgba(255,255,255,${0.15 + 0.6 * glow})`;
-      ctx2d.lineWidth = 2 * dpr;
-      ctx2d.beginPath();
-      ctx2d.roundRect(x0 + pad8, y0 + pad8, x1 - x0 - 2 * pad8, y1 - y0 - 2 * pad8, 14 * dpr);
-      ctx2d.fill();
-      ctx2d.stroke();
-      ctx2d.fillStyle = `rgba(230,240,255,${0.5 + 0.5 * glow})`;
-      ctx2d.font = `600 ${16 * dpr}px system-ui`;
-      ctx2d.fillText(pad.name, (x0 + x1) / 2, y1 - 22 * dpr);
-    }),
-  );
+  ctx2d.font = `${12 * dpr}px system-ui`;
+  for (let i = 0; i <= GROOVE_LEVELS; i++) {
+    const y = band(i);
+    ctx2d.strokeStyle = `rgba(143,211,255,${playing ? 0.25 : 0.1})`;
+    ctx2d.beginPath();
+    ctx2d.moveTo(0, y);
+    ctx2d.lineTo(w, y);
+    ctx2d.stroke();
+    if (i < GROOVE_LEVELS) {
+      const active = playing && i === grooveLevel;
+      if (active) {
+        ctx2d.fillStyle = `hsla(${instrument.hue}, 90%, 55%, 0.12)`;
+        ctx2d.fillRect(0, band(i + 1), w, band(i) - band(i + 1));
+      }
+      ctx2d.fillStyle = active ? "#fff" : "rgba(200,220,255,0.6)";
+      ctx2d.fillText(GROOVE_NAMES[i], 8 * dpr, (band(i) + band(i + 1)) / 2 + 4 * dpr);
+    }
+  }
+  // 16-step bar of the playing level: rows = pieces, columns = steps, playhead highlighted.
+  const pat = GROOVES[grooveLevel];
+  const rows = Object.entries(pat);
+  const x0 = 0.2 * w, x1 = 0.8 * w, cell = (x1 - x0) / 16, top = 0.025 * h;
+  rows.forEach(([, steps], r) => {
+    for (let k = 0; k < 16; k++) {
+      const on = steps[k] !== ".";
+      const head = playing && k === grooveStep;
+      ctx2d.fillStyle = on
+        ? `hsla(${instrument.hue + r * 30}, 90%, ${head ? 75 : 55}%, ${head ? 1 : steps[k] === "x" ? 0.7 : 0.35})`
+        : `rgba(255,255,255,${head ? 0.35 : 0.06})`;
+      ctx2d.fillRect(x0 + k * cell + 1, top + r * 9 * dpr, cell - 2, 7 * dpr);
+    }
+  });
   ctx2d.restore();
 }
 

@@ -155,3 +155,113 @@ export class DrumSynth {
     return h.hpY;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Groove sequencer: drums play themselves. The hand only chooses how busy the
+// groove is (level = screen band, like a note lane) and its accent (velocity).
+// ---------------------------------------------------------------------------
+
+export const GROOVE_NAMES = ["Sade", "Temel", "Groove", "Yoğun", "Coşkulu", "Fill"];
+
+/** 16 steps per bar. x = hit, o = soft (ghost) hit, . = rest. */
+type Pattern = Partial<Record<DrumPiece, string>>;
+export const GROOVES: Pattern[] = [
+  { kick: "x.......x.......", hihat: "o...o...o...o..." },
+  { kick: "x.......x.......", snare: "....x.......x...", hihat: "o.o.o.o.o.o.o.o." },
+  { kick: "x.....x.x.......", snare: "....x.......x...", hihat: "x.o.x.o.x.o.x.o." },
+  { kick: "x.....x.x.x.....", snare: "....x..o....x..o", hihat: "xoooxoooxoooxooo" },
+  { kick: "x.x...x.x.x...x.", snare: "....x..o.o..x..o", hihat: "xoxoxoxoxoxoxoxo", tom2: "..............o." },
+  { kick: "x.....x.x.......", snare: "....x...xox.xoxo", hihat: "x.x.x.x.........", tom1: "..........x.x...", tom2: "..............xx" },
+];
+const STEP_VEL: Record<string, number> = { x: 1, o: 0.45 };
+
+export class GrooveSequencer {
+  bpm = 100;
+  swing = 0.08;
+  playing = false;
+  level = 0;
+  step = 0;
+  private accent = 1;
+  private untilNext = 0;
+  private stopAtBarEnd = false;
+  private crashNext = false;
+  /** Called on every step (from the audio thread). */
+  onStep: ((step: number, level: number) => void) | null = null;
+
+  constructor(private sampleRate: number, private drums: DrumSynth) {}
+
+  /** Pinch: start (or keep) the groove at `level`. */
+  start(level: number, velocity: number): void {
+    this.accent = Math.max(0.3, Math.min(1, velocity));
+    this.stopAtBarEnd = false;
+    if (this.playing) {
+      this.setLevel(level);
+      return;
+    }
+    this.playing = true;
+    this.level = this.clampLevel(level);
+    this.step = 0;
+    this.untilNext = 0; // first step fires immediately → no added latency
+    this.crashNext = true;
+  }
+
+  setLevel(level: number): void {
+    const l = this.clampLevel(level);
+    if (l > this.level) this.crashNext = true; // lifting the hand → crash on the next downbeat
+    this.level = l;
+  }
+
+  /** Release: the bar plays to its end, then the groove stops. */
+  release(): void {
+    if (this.playing) this.stopAtBarEnd = true;
+  }
+
+  stop(): void {
+    this.playing = false;
+    this.stopAtBarEnd = false;
+  }
+
+  private clampLevel(l: number) {
+    return Math.max(0, Math.min(GROOVES.length - 1, Math.round(l)));
+  }
+
+  private stepSamples(step: number): number {
+    const base = (60 / this.bpm / 4) * this.sampleRate;
+    return base * (step % 2 === 0 ? 1 + this.swing : 1 - this.swing);
+  }
+
+  private fire(): void {
+    if (this.step === 0 && this.stopAtBarEnd) {
+      this.stop();
+      return;
+    }
+    const pat = GROOVES[this.level];
+    for (const [piece, steps] of Object.entries(pat) as [DrumPiece, string][]) {
+      const v = STEP_VEL[steps[this.step]];
+      if (v) this.drums.trigger(GM[piece], v * this.accent);
+    }
+    if (this.step === 0 && this.crashNext) {
+      this.drums.trigger(GM.crash, 0.8 * this.accent);
+      this.crashNext = false;
+    }
+    this.onStep?.(this.step, this.level);
+  }
+
+  /** Renders drums into `out`, firing steps at sample-accurate positions. */
+  render(out: Float32Array): void {
+    let pos = 0;
+    while (pos < out.length) {
+      if (this.playing && this.untilNext <= 0) {
+        this.fire();
+        if (this.playing) {
+          this.untilNext += this.stepSamples(this.step);
+          this.step = (this.step + 1) % 16;
+        }
+      }
+      const n = this.playing ? Math.min(out.length - pos, Math.max(1, Math.ceil(this.untilNext))) : out.length - pos;
+      this.drums.render(out.subarray(pos, pos + n));
+      if (this.playing) this.untilNext -= n;
+      pos += n;
+    }
+  }
+}

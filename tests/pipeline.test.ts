@@ -89,23 +89,22 @@ describe("GesturePipeline menu zone and glide", () => {
   });
 });
 
-describe("GesturePipeline drum mode", () => {
-  it("an open hand striking down hits a pad once, without pinching", () => {
-    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, mode: "drums" });
+describe("GesturePipeline groove mode", () => {
+  it("pinch starts the groove at the band's level and moving changes the level (no re-strike)", () => {
+    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, mode: "groove" });
     const ev: number[][] = [];
     let t = 0;
-    const ys = [0.3, 0.3, 0.3, 0.33, 0.4, 0.5, 0.6, 0.68, 0.7, 0.7, 0.7, 0.69, 0.66, 0.6, 0.55, 0.5];
-    for (const y of ys) ev.push(...p.process([{ landmarks: hand(0.45, y, 0.08), handedness: "Right", score: 1 }], (t += 33)).events);
+    const step = (y: number, d: number) => ev.push(...p.process([{ landmarks: hand(0.5, y, d), handedness: "Right", score: 1 }], (t += 33)).events);
+    for (let i = 0; i < 5; i++) step(0.8, 0.08);
+    for (let i = 0; i < 5; i++) step(0.8, 0.005);
+    for (let i = 0; i < 40; i++) step(0.8 - i * 0.017, 0.005);
+    for (let i = 0; i < 5; i++) step(0.12, 0.08);
     const ons = ev.filter((e) => e[0] === EV.NOTE_ON);
     expect(ons).toHaveLength(1);
-    expect([36, 38, 42, 45, 48, 49]).toContain(ons[0][2]);
-    expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(0);
-  });
-
-  it("pinching in drum mode plays nothing", () => {
-    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, mode: "drums" });
-    let n = 0;
-    for (let i = 0; i < 40; i++) n += p.process([{ landmarks: hand(0.5, 0.5, i < 10 ? 0.08 : 0.005), handedness: "Right", score: 1 }], i * 33).events.length;
-    expect(n).toBe(0);
+    expect(ons[0][2]).toBe(0);
+    const levels = ev.filter((e) => e[0] === EV.PITCH).map((e) => e[2]);
+    expect(levels.length).toBeGreaterThan(2);
+    expect(Math.max(...levels)).toBe(5);
+    expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(1);
   });
 });
