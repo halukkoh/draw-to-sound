@@ -100,21 +100,41 @@ describe("Looper", () => {
     expect(types).toContain(EV.NOTE_OFF);
   });
 
-  it("later takes wait for the loop start and record exactly one loop on a new track", () => {
+  it("later takes start immediately, record exactly one loop and stack as a new track", () => {
     const { l } = setup();
     firstTake(l, 8);
-    runBeats(l, 0.5);
+    runBeats(l, 2.5); // somewhere in the loop
     expect(l.state).toBe("playing");
+    const startPos = l.pos;
     expect(l.requestRecord({ kind: "synth", name: "Synth Bass" })).toBe(true);
-    expect(l.state).toBe("armed");
-    runBeats(l, 8);
     expect(l.state).toBe("recording");
     expect(l.freeRun).toBe(false);
     l.record(EV.NOTE_ON, 0, 40, 1);
-    runBeats(l, 8);
+    runBeats(l, 7.9);
+    expect(l.state).toBe("recording");
+    runBeats(l, 0.2);
     expect(l.state).toBe("playing");
+    expect(Math.abs(l.pos - startPos - 0.1)).toBeLessThan(0.05);
     expect(l.tracks.map((t) => t.name)).toEqual(["Grand Piano", "Synth Bass"]);
     expect(l.bars).toBe(2);
+    // third take stacks too
+    expect(l.requestRecord({ kind: "synth", name: "Warm Pad" })).toBe(true);
+    l.record(EV.NOTE_ON, 0, 60, 1);
+    runBeats(l, 8.1);
+    expect(l.tracks).toHaveLength(3);
+  });
+
+  it("a groove that is already running when recording starts is captured", () => {
+    const { l, slots } = setup();
+    l.record(EV.NOTE_ON, 0, 2, 0.9); // live groove started before pressing record
+    l.requestRecord({ kind: "drums", name: "Elektronik Davul" });
+    runBeats(l, 4); // count-in
+    runBeats(l, 4.1);
+    l.cancel(); // 1-bar loop
+    runBeats(l, 3.9);
+    runBeats(l, 4);
+    const played = slots[0].played;
+    expect(played.find((e) => e[0] === EV.NOTE_ON)).toEqual([EV.NOTE_ON, 0, 2, 0.9]);
   });
 
   it("drops an empty take, and mute / remove / clear work", () => {

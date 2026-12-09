@@ -86,7 +86,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     const L = this.looper;
     switch (d.action) {
       case "record":
-        if (L.state === "countIn" || L.state === "armed" || L.state === "recording") L.cancel();
+        if (L.state === "countIn" || L.state === "recording") L.cancel();
         else L.requestRecord(this.live.spec);
         break;
       case "clear":

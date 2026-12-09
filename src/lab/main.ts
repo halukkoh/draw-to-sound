@@ -62,10 +62,10 @@ function toggleRecord() {
 
 function renderTracks(l: LoopInfo) {
   const rec = $("loop-rec");
-  const busy = l.state === "countIn" || l.state === "armed" || l.state === "recording";
+  const busy = l.state === "countIn" || l.state === "recording";
   rec.classList.toggle("rec", busy);
   rec.textContent =
-    l.state === "countIn" ? "Sayım… (iptal)" : l.state === "armed" ? "Bekliyor… (iptal)" : l.state === "recording" ? (l.freeRun ? "■ Bitir (döngü uzunluğu)" : "■ Erken bitir") : "● Kaydet";
+    l.state === "countIn" ? "Sayım… (iptal)" : l.state === "recording" ? (l.freeRun ? "■ Bitir (döngü uzunluğu)" : "■ Erken bitir") : "● Kaydet";
   $("loop-tracks").innerHTML = l.tracks
     .map(
       (t, i) => `<div class="trk ${t.muted ? "muted" : ""} ${t.id === l.recId ? "rec" : ""}">
@@ -668,7 +668,7 @@ function drawLoop(w: number, h: number) {
   ctx2d.font = `${12 * dpr}px system-ui`;
   ctx2d.fillStyle = "rgba(230,240,255,0.85)";
   const label =
-    loop.state === "recording" ? `● KAYIT · ${instrument.name}` : loop.state === "armed" ? "Kayıt döngü başında başlayacak…" : `Loop · ${loop.bars} ölçü · ${loop.tracks.length} katman`;
+    loop.state === "recording" ? `● KAYIT · ${instrument.name} · bir tur sonra katman olarak eklenecek` : `Loop · ${loop.bars} ölçü · ${loop.tracks.length} katman`;
   ctx2d.fillText(label, x0, y - 10 * dpr);
   if (loop.state === "recording") {
     ctx2d.strokeStyle = "rgba(255,70,95,0.85)";
