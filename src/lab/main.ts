@@ -11,6 +11,8 @@ import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarke
 import { GesturePipeline, DEFAULT_PIPELINE, type HandView, type HandInput } from "../vision/pipeline";
 import { PitchLanes } from "../vision/pitchLanes";
 import { Rolling, fmt } from "./stats";
+import { RadialMenu } from "./radialMenu";
+import { INSTRUMENTS, instrumentById, type InstrumentDef } from "../instruments/registry";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const video = $<HTMLVideoElement>("video");
@@ -41,6 +43,26 @@ let worker: Worker | null = null;
 let mainPipeline: GesturePipeline | null = null;
 let inFlight = false;
 let pianoStatus = "yükleniyor…";
+const INSTRUMENT_KEY = "dts.instrument.v1";
+let instrument: InstrumentDef = INSTRUMENTS[0];
+const menu = new RadialMenu(INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })));
+
+/** Switches the playing instrument (radial menu, panel buttons or keys 1–6). */
+function selectInstrument(id: string) {
+  const def = instrumentById(id);
+  if (!def || !engine) return;
+  instrument = def;
+  engine.selectInstrument(def.kind, def.preset);
+  applySettings({ pitchMode: def.pitchMode });
+  localStorage.setItem(INSTRUMENT_KEY, def.id);
+  document.querySelectorAll<HTMLButtonElement>("#instruments button").forEach((b) => b.classList.toggle("on", b.dataset.id === def.id));
+}
+
+function buildInstrumentButtons() {
+  const box = $("instruments");
+  box.innerHTML = INSTRUMENTS.map((d, i) => `<button data-id="${d.id}" title="Kısayol: ${i + 1}">${i + 1}. ${d.name}</button>`).join("");
+  box.querySelectorAll<HTMLButtonElement>("button").forEach((b) => (b.onclick = () => selectInstrument(b.dataset.id!)));
+}
 let currentSettings: PipelineSettings = { predictMs: 30 };
 
 /** Sends settings to wherever the gesture pipeline runs (worker or main thread). */
@@ -52,8 +74,18 @@ function applySettings(s: PipelineSettings) {
   mainPipeline?.applySettings(currentSettings);
 }
 
+/**
+ * Calibration sets the pinch thresholds. Note lanes keep the full-screen default:
+ * a short measured reach squeezed all 15 lanes into a thin band, which made notes
+ * hard to hit. The lanes only widen when the measured reach is larger than the default.
+ */
 function calibrationSettings(c: Calibration): PipelineSettings {
-  return { pinchOn: c.pinchOn, pinchOff: c.pinchOff, lanesTop: c.top, lanesBottom: c.bottom };
+  return {
+    pinchOn: c.pinchOn,
+    pinchOff: c.pinchOff,
+    lanesTop: Math.min(c.top, DEFAULT_PIPELINE.lanes.top),
+    lanesBottom: Math.max(c.bottom, DEFAULT_PIPELINE.lanes.bottom),
+  };
 }
 
 let calibrating = false;
@@ -94,6 +126,8 @@ $<HTMLButtonElement>("start").onclick = async () => {
     $("start-screen").remove();
     $("panel").hidden = false;
     bindControls();
+    buildInstrumentButtons();
+    selectInstrument(localStorage.getItem(INSTRUMENT_KEY) ?? INSTRUMENTS[0].id);
     await fillCameraList();
     requestAnimationFrame(draw);
     setInterval(renderStats, 250);
@@ -249,10 +283,12 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
   const now = performance.now();
   for (const h of v) {
     const tr = trails.get(h.id) ?? [];
-    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" });
+    tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" && !h.silent });
     while (tr.length && now - tr[0].t > TRAIL_MS) tr.shift();
     trails.set(h.id, tr);
   }
+  const chosen = menu.update(v, now, canvas.clientWidth / Math.max(1, canvas.clientHeight));
+  if (chosen) selectInstrument(chosen);
   if (eventCount > 0 && flashMode && v.some((h) => h.phase === "ENGAGED")) flash();
 }
 
@@ -263,6 +299,12 @@ function flash() {
   setTimeout(() => flashEl.classList.remove("on"), 60);
 }
 window.addEventListener("keydown", (e) => {
+  const digit = /^Digit([1-9])$/.exec(e.code);
+  if (digit && engine && !(e.target instanceof HTMLInputElement)) {
+    const def = INSTRUMENTS[Number(digit[1]) - 1];
+    if (def) selectInstrument(def.id);
+    return;
+  }
   if (e.code === "Space" && engine) {
     e.preventDefault();
     engine.click();
@@ -416,7 +458,7 @@ function draw() {
         if (life <= 0 || (!b.on && pass === 0)) continue;
         const width = b.on ? (pass === 0 ? 26 : 6) : 2;
         const alpha = b.on ? (pass === 0 ? 0.16 : 0.9) : 0.2;
-        ctx2d.strokeStyle = b.on ? `hsla(${195 - 40 * (1 - life)}, 95%, ${pass === 0 ? 60 : 82}%, ${alpha * life})` : `rgba(255,255,255,${alpha * life})`;
+        ctx2d.strokeStyle = b.on ? `hsla(${instrument.hue - 40 * (1 - life)}, 95%, ${pass === 0 ? 60 : 82}%, ${alpha * life})` : `rgba(255,255,255,${alpha * life})`;
         ctx2d.lineWidth = width * dpr * (0.35 + 0.65 * life);
         ctx2d.beginPath();
         ctx2d.moveTo(a.x * w, a.y * h);
@@ -426,6 +468,8 @@ function draw() {
     }
   }
   ctx2d.restore();
+
+  drawMenu(w, h);
 
   // skeletons + cursors
   for (const v of views) {
@@ -460,5 +504,71 @@ function draw() {
   requestAnimationFrame(draw);
 }
 
+/** Right-edge menu handle, dwell ring and the open radial menu. */
+function drawMenu(w: number, h: number) {
+  const zoneX = DEFAULT_PIPELINE.menuZoneX * w;
+  const grad = ctx2d.createLinearGradient(zoneX, 0, w, 0);
+  grad.addColorStop(0, "rgba(143,211,255,0)");
+  grad.addColorStop(1, `rgba(143,211,255,${menu.state === "closed" ? 0.1 : 0.22})`);
+  ctx2d.fillStyle = grad;
+  ctx2d.fillRect(zoneX, 0, w - zoneX, h);
+  ctx2d.save();
+  ctx2d.translate(w - 14 * dpr, h / 2);
+  ctx2d.rotate(-Math.PI / 2);
+  ctx2d.textAlign = "center";
+  ctx2d.fillStyle = "rgba(220,235,255,0.55)";
+  ctx2d.font = `${12 * dpr}px system-ui`;
+  ctx2d.fillText(`MENÜ · ${instrument.name}`, 0, 0);
+  ctx2d.restore();
+
+  if (menu.state === "arming") {
+    const v = views.find((x) => x.silent);
+    if (v) {
+      ctx2d.strokeStyle = "rgba(255,255,255,0.9)";
+      ctx2d.lineWidth = 3 * dpr;
+      ctx2d.beginPath();
+      ctx2d.arc(v.tip.x * w, v.tip.y * h, 24 * dpr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * menu.armProgress);
+      ctx2d.stroke();
+    }
+  }
+  if (menu.state !== "open") return;
+
+  const cx = menu.center.x * w, cy = menu.center.y * h;
+  const r0 = menu.innerR * h, r1 = 0.3 * h;
+  const n = menu.items.length;
+  const slice = (Math.PI * 2) / n;
+  ctx2d.save();
+  ctx2d.fillStyle = "rgba(5,8,16,0.55)";
+  ctx2d.beginPath();
+  ctx2d.arc(cx, cy, r1 + 6 * dpr, 0, Math.PI * 2);
+  ctx2d.fill();
+  menu.items.forEach((it, i) => {
+    // slice i is centred on angle i*slice measured clockwise from straight up
+    const a0 = -Math.PI / 2 + i * slice - slice / 2, a1 = a0 + slice;
+    const hot = i === menu.hovered;
+    const current = it.id === instrument.id;
+    ctx2d.beginPath();
+    ctx2d.arc(cx, cy, r1, a0 + 0.02, a1 - 0.02);
+    ctx2d.arc(cx, cy, r0, a1 - 0.02, a0 + 0.02, true);
+    ctx2d.closePath();
+    ctx2d.fillStyle = `hsla(${it.hue}, 90%, ${hot ? 60 : 35}%, ${hot ? 0.85 : 0.45})`;
+    ctx2d.fill();
+    if (current) {
+      ctx2d.strokeStyle = "rgba(255,255,255,0.8)";
+      ctx2d.lineWidth = 2 * dpr;
+      ctx2d.stroke();
+    }
+    const am = (a0 + a1) / 2, rm = (r0 + r1) / 2;
+    ctx2d.fillStyle = "#fff";
+    ctx2d.textAlign = "center";
+    ctx2d.font = `${hot ? 600 : 400} ${13 * dpr}px system-ui`;
+    ctx2d.fillText(it.label, cx + Math.cos(am) * rm, cy + Math.sin(am) * rm + 4 * dpr);
+  });
+  ctx2d.fillStyle = "rgba(220,235,255,0.75)";
+  ctx2d.font = `${11 * dpr}px system-ui`;
+  ctx2d.fillText(menu.hovered >= 0 ? "bırak → seç" : "iptal", cx, cy + 4 * dpr);
+  ctx2d.restore();
+}
+
 // Exposed for console debugging.
-Object.assign(window, { dts: { get engine() { return engine; }, EV } });
+Object.assign(window, { dts: { get engine() { return engine; }, EV, menu } });

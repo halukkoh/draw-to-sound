@@ -8,6 +8,7 @@
 import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY } from "./controlEvents";
 import { Sampler } from "./sampler";
+import { Synth, type SynthPreset } from "./synth";
 
 declare const sampleRate: number;
 declare const currentFrame: number;
@@ -50,6 +51,9 @@ class EngineProcessor extends AudioWorkletProcessor {
   private latencies: number[] = [];
   private sampler = new Sampler({ maxVoices: 48, releaseSec: 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
   private allLayers: number[] = [];
+  /** Which engine answers NOTE_ON: the multi-sampler (with additive fallback) or the synth. */
+  private active: "sampler" | "synth" = "sampler";
+  private synth: Synth | null = null;
   private R = new Float32Array(128);
   private mono = new Float32Array(128);
 
@@ -61,6 +65,14 @@ class EngineProcessor extends AudioWorkletProcessor {
       else if (d?.type === "instrument") {
         this.allLayers = d.layers;
         this.sampler = new Sampler({ maxVoices: 48, releaseSec: d.release ?? 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
+      } else if (d?.type === "select") {
+        this.allNotesOff();
+        this.active = d.kind;
+        if (d.kind === "synth") {
+          const preset = d.preset as SynthPreset;
+          if (this.synth) this.synth.setPreset(preset);
+          else this.synth = new Synth(sampleRate, preset);
+        }
       } else if (d?.type === "zone") {
         this.sampler.addZone({ root: d.root, layer: d.layer, sampleRate: d.sampleRate, left: d.left, right: d.right });
       }
@@ -80,6 +92,12 @@ class EngineProcessor extends AudioWorkletProcessor {
     v.gain = 0;
   }
 
+  private allNotesOff() {
+    this.sampler.allOff();
+    this.synth?.allOff();
+    for (const v of this.voices) v.releasing = true;
+  }
+
   private drain(arrivalAbsMs: number) {
     if (!this.ring) return;
     const r = this.rec;
@@ -88,20 +106,22 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (sentAt > 0) this.latencies.push(arrivalAbsMs - sentAt);
       switch (type) {
         case EV.NOTE_ON:
-          if (!this.sampler.noteOn(id, a, b, this.allLayers)) this.noteOn(id, a, b);
+          if (this.active === "synth" && this.synth) this.synth.noteOn(id, a, b);
+          else if (!this.sampler.noteOn(id, a, b, this.allLayers)) this.noteOn(id, a, b);
           break;
         case EV.NOTE_OFF:
           this.sampler.noteOff(id);
+          this.synth?.noteOff(id);
           for (const v of this.voices) if (v.active && v.id === id) v.releasing = true;
           break;
         case EV.PITCH:
+          this.synth?.pitch(id, a);
           for (const v of this.voices) if (v.active && v.id === id && !v.releasing) v.targetFreq = midiToHz(a);
           break;
         case EV.EXPRESSION: this.expression = Math.max(0, Math.min(1, a)); break;
         case EV.CLICK: this.clickRemaining = Math.round(sampleRate * 0.012); this.clickGain = a || 0.8; break;
         case EV.ALL_OFF:
-          this.sampler.allOff();
-          for (const v of this.voices) v.releasing = true;
+          this.allNotesOff();
           break;
       }
     }
@@ -152,7 +172,10 @@ class EngineProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // 3) Latency-test click (mono).
+    // 3) Synth (mono).
+    this.synth?.render(mono);
+
+    // 4) Latency-test click (mono).
     if (this.clickRemaining > 0) {
       const c = Math.min(this.clickRemaining, n);
       for (let i = 0; i < c; i++) mono[i] += (Math.random() * 2 - 1) * this.clickGain;
