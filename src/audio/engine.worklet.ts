@@ -10,6 +10,8 @@ import { EV, RECORD_SIZE, RING_CAPACITY } from "./controlEvents";
 import { Sampler } from "./sampler";
 import { makeSlot, type InstrumentSpec, type Slot, type SlotContext } from "./slots";
 import { Looper, type LoopTick } from "./looper";
+import { Jam } from "./jam";
+import { instrumentById } from "../instruments/registry";
 
 declare const sampleRate: number;
 declare const currentFrame: number;
@@ -33,6 +35,11 @@ class EngineProcessor extends AudioWorkletProcessor {
   private ctx: SlotContext;
   private live: Slot;
   private looper: Looper;
+  /** Zero-click jam mode (the app page); the lab page leaves it off. */
+  private jamOn = false;
+  private jam: Jam;
+  private lastJamPost = 0;
+  private lastNoticeSeq = 0;
   private ticks: { at: number; t: number; accent: boolean }[] = [];
   private lastPost = 0;
   private tracksDirty = true;
@@ -51,6 +58,14 @@ class EngineProcessor extends AudioWorkletProcessor {
     // Only the live drum slot reports steps (for the on-screen bar).
     this.live = makeSlot(PIANO, { ...this.ctx, onStep: this.postStep });
     this.looper = new Looper(sampleRate, (spec, id) => makeSlot(spec, this.ctx, id * 100000));
+    this.jam = new Jam({
+      sampleRate,
+      kit: instrumentById("electronic-kit")!.kit!,
+      bassPreset: { ...instrumentById("synth-bass")!.preset!, transpose: 0 },
+      padPreset: { ...instrumentById("warm-pad")!.preset!, gain: 0.06 },
+      makeSlot: (spec, n) => makeSlot(spec, this.ctx, n * 1000 + 500000),
+    });
+    this.jam.onStep = this.postStep;
 
     this.port.onmessage = (e: MessageEvent) => {
       const d = e.data;
@@ -68,13 +83,19 @@ class EngineProcessor extends AudioWorkletProcessor {
         case "select":
           this.live.allOff();
           this.live = makeSlot(d.spec as InstrumentSpec, { ...this.ctx, onStep: this.postStep });
+          this.jam.liveSpec = d.spec;
+          this.jam.bassMuted = !!d.bass;
           break;
         case "bpm":
           this.bpm = d.bpm;
           this.looper.bpm = d.bpm;
+          this.jam.bpm = d.bpm;
           break;
         case "loop":
           this.loopCommand(d);
+          break;
+        case "jam":
+          this.jamCommand(d);
           break;
       }
     };
@@ -115,6 +136,52 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.postLoop(true);
   }
 
+  private jamCommand(d: { action: string; on?: boolean; present?: boolean; energy?: number }) {
+    switch (d.action) {
+      case "enable":
+        this.jamOn = !!d.on;
+        if (!this.jamOn) this.jam.setPresence(false);
+        break;
+      case "presence":
+        if (this.jamOn) this.jam.setPresence(!!d.present);
+        break;
+      case "energy":
+        this.jam.energy = Math.max(0, Math.min(1, d.energy ?? 0));
+        break;
+      case "capture":
+        this.jam.requestCapture();
+        break;
+      case "undo":
+        this.jam.undo();
+        break;
+      case "clear":
+        this.jam.clearLayers();
+        break;
+    }
+    this.postJam(true);
+  }
+
+  private postJam(force = false) {
+    if (!this.jamOn) return;
+    if (!force && currentFrame - this.lastJamPost < sampleRate / 20) return;
+    this.lastJamPost = currentFrame;
+    const j = this.jam;
+    const msg: Record<string, unknown> = {
+      type: "jam",
+      running: j.running,
+      beat: j.beat,
+      chord: j.chordIndex,
+      level: j.level,
+      layers: j.layers.map((l) => l.name),
+      pending: j.pendingCapture,
+    };
+    if (j.noticeSeq !== this.lastNoticeSeq) {
+      this.lastNoticeSeq = j.noticeSeq;
+      msg.notice = j.notice;
+    }
+    this.port.postMessage(msg);
+  }
+
   private drain(arrivalAbsMs: number) {
     if (!this.ring) return;
     const r = this.rec;
@@ -125,6 +192,11 @@ class EngineProcessor extends AudioWorkletProcessor {
         case EV.NOTE_ON:
         case EV.NOTE_OFF:
         case EV.PITCH: {
+          if (this.jamOn) {
+            const m = this.jam.mapLive(type, id, a, b);
+            this.live.event(m[0], m[1], m[2], m[3]);
+            break;
+          }
           const wasRecording = this.looper.recording;
           this.live.event(type, id, a, b);
           this.looper.record(type, id, a, b);
@@ -140,6 +212,12 @@ class EngineProcessor extends AudioWorkletProcessor {
           break;
         case EV.ALL_OFF:
           this.live.allOff();
+          break;
+        case EV.GESTURE:
+          if (this.jamOn) {
+            this.jam.gesture(a);
+            this.postJam(true);
+          }
           break;
       }
     }
@@ -202,6 +280,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.sampler.render(L, R);
     this.live.render(mono, L, R);
     for (const t of this.looper.tracks) t.slot.render(mono, L, R);
+    if (this.jamOn || this.jam.running) this.jam.render(mono, L, R);
     this.renderTicks(mono, ticks);
 
     if (this.clickRemaining > 0) {
@@ -218,6 +297,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     }
 
     this.postLoop(this.tracksDirty);
+    this.postJam(this.jam.noticeSeq !== this.lastNoticeSeq);
     if (this.latencies.length >= 16 || (this.latencies.length > 0 && currentFrame % (sampleRate / 2) < n)) {
       this.port.postMessage({ type: "latency", samples: this.latencies });
       this.latencies = [];

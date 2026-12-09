@@ -25,6 +25,8 @@ export interface HandFeatures {
   pinch: number;
   /** Mean fingertip distance from palm centre / handScale. */
   openness: number;
+  /** Mean index..pinky fingertip distance from palm centre / handScale. ~0.5 fist, ~1.4 open hand. */
+  curl: number;
   indexTip: Pt;
   palm: Pt;
 }
@@ -46,8 +48,11 @@ export function computeHandFeatures(lm: readonly Pt[]): HandFeatures {
   };
   const tips: number[] = [LM.THUMB_TIP, LM.INDEX_TIP, LM.MIDDLE_TIP, LM.RING_TIP, LM.PINKY_TIP];
   const openness = tips.reduce((s, i) => s + dist(lm[i], palm), 0) / tips.length / handScale;
+  const fingers: number[] = [LM.INDEX_TIP, LM.MIDDLE_TIP, LM.RING_TIP, LM.PINKY_TIP];
+  const curl = fingers.reduce((s, i) => s + dist(lm[i], palm), 0) / fingers.length / handScale;
   return {
     handScale,
+    curl,
     pinch: dist(lm[LM.THUMB_TIP], lm[LM.INDEX_TIP]) / handScale,
     openness,
     indexTip: { x: lm[LM.INDEX_TIP].x, y: lm[LM.INDEX_TIP].y },

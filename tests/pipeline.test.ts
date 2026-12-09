@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { GesturePipeline, DEFAULT_PIPELINE } from "../src/vision/pipeline";
-import { EV } from "../src/audio/controlEvents";
+import { GesturePipeline, DEFAULT_PIPELINE, JAM_LANES } from "../src/vision/pipeline";
+import { EV, GESTURE_FIST, GESTURE_WAVE } from "../src/audio/controlEvents";
 import type { Pt } from "../src/vision/handFeatures";
 
 /** Synthetic hand: wrist at (cx, cy+0.15), middle MCP 0.1 above it; thumb tip at given distance from index tip. */
@@ -106,5 +106,65 @@ describe("GesturePipeline groove mode", () => {
     expect(levels.length).toBeGreaterThan(2);
     expect(Math.max(...levels)).toBe(5);
     expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(1);
+  });
+});
+
+/** Hand with all four fingers extended by `len` above the knuckles (negative → curled into a fist). */
+function poseHand(cx: number, cy: number, len: number, pinchDist: number | null): Pt[] {
+  const lm: Pt[] = Array.from({ length: 21 }, () => ({ x: cx, y: cy }));
+  lm[0] = { x: cx, y: cy + 0.1 }; // wrist; middle MCP at (cx, cy) → handScale 0.1
+  const knuckles: [number, number][] = [[5, -0.03], [9, 0], [13, 0.02], [17, 0.04]];
+  for (const [i, dx] of knuckles) {
+    lm[i] = { x: cx + dx, y: cy };
+    lm[i + 3] = { x: cx + dx, y: cy - len }; // tip
+  }
+  lm[4] = pinchDist === null ? { x: cx - 0.09, y: cy + 0.04 } : { x: lm[8].x + pinchDist, y: lm[8].y };
+  return lm;
+}
+
+describe("GesturePipeline jam gestures", () => {
+  const jamPipe = () => new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, mode: "jam" });
+  const run = (p: GesturePipeline, frames: Pt[][], t0 = 0) => {
+    const evs: number[][] = [];
+    frames.forEach((lm, i) => evs.push(...p.process([{ landmarks: lm, handedness: "Right", score: 1 }], t0 + i * 33).events));
+    return evs;
+  };
+
+  it("a held fist sends one GESTURE_FIST and no note", () => {
+    const p = jamPipe();
+    const frames = [...Array(5).fill(poseHand(0.5, 0.5, 0.1, null)), ...Array(20).fill(poseHand(0.5, 0.5, -0.01, 0.004))];
+    const evs = run(p, frames);
+    expect(evs.filter((e) => e[0] === EV.GESTURE && e[2] === GESTURE_FIST)).toHaveLength(1);
+    expect(evs.filter((e) => e[0] === EV.NOTE_ON)).toHaveLength(0);
+  });
+
+  it("an open palm waved left-right sends GESTURE_WAVE once", () => {
+    const p = jamPipe();
+    const frames: Pt[][] = [];
+    for (let i = 0; i < 40; i++) frames.push(poseHand(0.5 + 0.08 * Math.sin(i / 2), 0.5, 0.1, null));
+    const evs = run(p, frames);
+    expect(evs.filter((e) => e[0] === EV.GESTURE && e[2] === GESTURE_WAVE)).toHaveLength(1);
+    expect(evs.filter((e) => e[0] === EV.NOTE_ON)).toHaveLength(0);
+  });
+
+  it("pinching plays a lane number (0..6), not a MIDI note", () => {
+    const p = jamPipe();
+    const frames = [...Array(5).fill(poseHand(0.5, 0.5, 0.1, null)), ...Array(10).fill(poseHand(0.5, 0.5, 0.1, 0.004))];
+    const on = run(p, frames).find((e) => e[0] === EV.NOTE_ON)!;
+    expect(on[2]).toBeGreaterThanOrEqual(0);
+    expect(on[2]).toBeLessThan(JAM_LANES);
+  });
+
+  it("slow hand movement is not a wave", () => {
+    const p = jamPipe();
+    const frames: Pt[][] = [];
+    for (let i = 0; i < 120; i++) frames.push(poseHand(0.3 + 0.004 * i, 0.5, 0.1, null));
+    expect(run(p, frames).filter((e) => e[0] === EV.GESTURE)).toHaveLength(0);
+  });
+
+  it("notes mode sends no gestures", () => {
+    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0 });
+    const frames = Array(20).fill(poseHand(0.5, 0.5, -0.01, null));
+    expect(run(p, frames).filter((e) => e[0] === EV.GESTURE)).toHaveLength(0);
   });
 });
