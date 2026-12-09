@@ -129,7 +129,6 @@ function drawStrokes(w: number, h: number) {
   ctx2d.save();
   ctx2d.lineCap = "round";
   ctx2d.lineJoin = "round";
-  ctx2d.globalCompositeOperation = "lighter";
   const all = [...strokes, ...liveStrokes.values()];
   let head = -1;
   if (loop && loop.state !== "idle" && loop.state !== "countIn" && !loop.freeRun) {
@@ -138,21 +137,37 @@ function drawStrokes(w: number, h: number) {
     head = ((loop.pos + dt * (bpm / 60)) % loop.beats) / loop.beats;
   }
   for (const st of all) {
-    const dim = muted.has(st.name) ? 0.25 : 1;
-    for (const pass of [0, 1]) {
-      ctx2d.strokeStyle = `hsla(${st.hue}, 95%, ${pass ? 80 : 60}%, ${(pass ? 0.9 : 0.18) * dim})`;
-      ctx2d.lineWidth = (pass ? 4 : 18) * dpr;
+    const dim = muted.has(st.name) ? 0.3 : 1;
+    // Glossy tube (reference look): soft glow, dark rim, body, lighter core, offset specular highlight.
+    const path = (dx = 0, dy = 0) => {
       ctx2d.beginPath();
-      st.points.forEach((p, i) => (i ? ctx2d.lineTo(p.x * right, p.y * h) : ctx2d.moveTo(p.x * right, p.y * h)));
+      st.points.forEach((p, i) => (i ? ctx2d.lineTo(p.x * right + dx, p.y * h + dy) : ctx2d.moveTo(p.x * right + dx, p.y * h + dy)));
+    };
+    const passes: [width: number, color: string, dx: number][] = [
+      [30, `hsla(${st.hue}, 95%, 60%, ${0.16 * dim})`, 0],
+      [20, `hsla(${st.hue}, 70%, 28%, ${0.95 * dim})`, 0],
+      [16, `hsla(${st.hue}, 85%, 55%, ${dim})`, 0],
+      [9, `hsla(${st.hue}, 95%, 72%, ${dim})`, -1],
+      [3, `rgba(255,255,255,${0.85 * dim})`, -3],
+    ];
+    for (const [width, color, d] of passes) {
+      ctx2d.strokeStyle = color;
+      ctx2d.lineWidth = width * dpr;
+      path(d * dpr, d * dpr);
       ctx2d.stroke();
     }
-    // points under the playhead light up
+    // where the playhead crosses the drawing: a bright spark
     if (head >= 0) {
       for (const p of st.points) {
         if (Math.abs(p.x - head) < 0.008) {
-          ctx2d.fillStyle = `hsla(${st.hue}, 100%, 85%, ${0.9 * dim})`;
+          const x = p.x * right, y = p.y * h;
+          const g = ctx2d.createRadialGradient(x, y, 0, x, y, 26 * dpr);
+          g.addColorStop(0, `rgba(255,255,255,${0.95 * dim})`);
+          g.addColorStop(0.25, `hsla(${st.hue}, 100%, 75%, ${0.7 * dim})`);
+          g.addColorStop(1, `hsla(${st.hue}, 100%, 60%, 0)`);
+          ctx2d.fillStyle = g;
           ctx2d.beginPath();
-          ctx2d.arc(p.x * right, p.y * h, 9 * dpr, 0, Math.PI * 2);
+          ctx2d.arc(x, y, 26 * dpr, 0, Math.PI * 2);
           ctx2d.fill();
         }
       }
@@ -628,7 +643,7 @@ function draw() {
   // mirrored, dimmed camera
   ctx2d.translate(w, 0);
   ctx2d.scale(-1, 1);
-  ctx2d.globalAlpha = 0.45;
+  ctx2d.globalAlpha = drawMode ? 0.8 : 0.45; // DRAW: camera stays visible, like the reference
   ctx2d.drawImage(video, 0, 0, w, h);
   ctx2d.restore();
 
@@ -704,7 +719,7 @@ function drawLanes(w: number, h: number) {
   ctx2d.font = `${11 * dpr}px system-ui`;
   for (let i = 0; i <= cfg.lanes; i++) {
     const y = (cfg.bottom - (i / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
-    ctx2d.strokeStyle = `rgba(143,211,255,${engaged ? 0.25 : 0.08})`;
+    ctx2d.strokeStyle = `rgba(143,211,255,${drawMode ? 0.06 : engaged ? 0.25 : 0.08})`;
     ctx2d.beginPath();
     ctx2d.moveTo(0, y);
     ctx2d.lineTo(w, y);
