@@ -25,6 +25,8 @@ const stats = {
   inferenceMs: new Rolling(),
   pipelineMs: new Rolling(),
   captureToEventsMs: new Rolling(),
+  captureToWorkerMs: new Rolling(),
+  drawMs: new Rolling(),
   queueMs: new Rolling(),
 };
 let lastFrameAt = 0;
@@ -82,12 +84,8 @@ $<HTMLButtonElement>("start").onclick = async () => {
     engine = new AudioEngine();
     await engine.start(); // inside the click handler → satisfies autoplay policy
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: fps }, facingMode: "user" },
-      audio: false,
-    });
-    video.srcObject = stream;
-    await video.play();
+    cameraFps = fps;
+    await openCamera(localStorage.getItem(CAMERA_KEY) ?? undefined);
 
     if (where === "worker") await startWorker(delegate);
     else await startMainThread(delegate);
@@ -96,6 +94,7 @@ $<HTMLButtonElement>("start").onclick = async () => {
     $("start-screen").remove();
     $("panel").hidden = false;
     bindControls();
+    await fillCameraList();
     requestAnimationFrame(draw);
     setInterval(renderStats, 250);
 
@@ -116,6 +115,57 @@ $<HTMLButtonElement>("start").onclick = async () => {
     errEl.textContent = err instanceof Error ? err.message : String(err);
   }
 };
+
+// ---------- camera (roadmap 1.1: cihaz seçimi) ----------
+const CAMERA_KEY = "dts.camera.v1";
+let cameraFps = 60;
+
+async function openCamera(deviceId?: string) {
+  const constraints = (id?: string): MediaStreamConstraints => ({
+    video: {
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      frameRate: { ideal: cameraFps },
+      ...(id ? { deviceId: { exact: id } } : { facingMode: "user" }),
+    },
+    audio: false,
+  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints(deviceId));
+  } catch (err) {
+    if (!deviceId) throw err;
+    localStorage.removeItem(CAMERA_KEY); // saved camera unplugged → fall back to default
+    stream = await navigator.mediaDevices.getUserMedia(constraints());
+  }
+  const old = video.srcObject as MediaStream | null;
+  video.srcObject = stream;
+  await video.play();
+  old?.getTracks().forEach((t) => t.stop());
+  stats.cameraFps = new Rolling(120);
+  lastFrameAt = 0;
+}
+
+function cameraLabel(): string {
+  const track = (video.srcObject as MediaStream | null)?.getVideoTracks()[0];
+  return track ? `${track.label} @ ${track.getSettings().frameRate ?? "?"} fps` : "";
+}
+
+async function fillCameraList() {
+  const select = $<HTMLSelectElement>("camera");
+  const current = (video.srcObject as MediaStream | null)?.getVideoTracks()[0]?.getSettings().deviceId;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  select.innerHTML = cams.map((c, i) => `<option value="${c.deviceId}">${c.label || `Kamera ${i + 1}`}</option>`).join("");
+  if (current) select.value = current;
+  select.onchange = async () => {
+    try {
+      await openCamera(select.value);
+      localStorage.setItem(CAMERA_KEY, select.value);
+    } catch (err) {
+      console.error("[camera]", err);
+    }
+  };
+}
 
 // ---------- S1: worker path ----------
 async function startWorker(delegate: "GPU" | "CPU") {
@@ -195,6 +245,7 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
   stats.inferenceMs.push(t.inferenceMs);
   stats.pipelineMs.push(t.pipelineMs);
   stats.captureToEventsMs.push(t.doneAbsMs - t.captureAbsMs);
+  stats.captureToWorkerMs.push(t.receivedAbsMs - t.captureAbsMs);
   const now = performance.now();
   for (const h of v) {
     const tr = trails.get(h.id) ?? [];
@@ -263,6 +314,8 @@ function renderStats() {
     ["Çıkarım ms (p50 / p95)", `${fmt(stats.inferenceMs.percentile(50))} / ${fmt(stats.inferenceMs.percentile(95))}`],
     ["Jest pipeline ms (p50)", fmt(stats.pipelineMs.percentile(50), 2)],
     ["Yakalama → olay ms (p50 / p95)", `${fmt(stats.captureToEventsMs.percentile(50))} / ${fmt(stats.captureToEventsMs.percentile(95))}`],
+    ["  ↳ kamera → worker ms (p50 / p95)", `${fmt(stats.captureToWorkerMs.percentile(50))} / ${fmt(stats.captureToWorkerMs.percentile(95))}`],
+    ["Çizim ms/kare (p50 / p95)", `${fmt(stats.drawMs.percentile(50))} / ${fmt(stats.drawMs.percentile(95))}`],
     ["Kuyruk → worklet ms (p50 / p95)", `${fmt(stats.queueMs.percentile(50))} / ${fmt(stats.queueMs.percentile(95))}`],
     ["Ses çıkışı ms (base + output)", `${fmt(a.baseLatencyMs)} + ${fmt(a.outputLatencyMs)}`],
     ["Tahmini toplam ms (p50 / p95)", `${fmt(est50, 0)} / ${fmt(est95, 0)}`],
@@ -278,13 +331,15 @@ function downloadReport() {
     userAgent: navigator.userAgent,
     where: whereInUse,
     delegate: delegateInUse,
-    video: { width: video.videoWidth, height: video.videoHeight },
+    video: { width: video.videoWidth, height: video.videoHeight, camera: cameraLabel() },
     audio: { sampleRate: a.sampleRate, baseLatencyMs: a.baseLatencyMs, outputLatencyMs: a.outputLatencyMs },
     samples: {
       cameraFps: stats.cameraFps.all(),
       inferenceMs: stats.inferenceMs.all(),
       pipelineMs: stats.pipelineMs.all(),
       captureToEventsMs: stats.captureToEventsMs.all(),
+      captureToWorkerMs: stats.captureToWorkerMs.all(),
+      drawMs: stats.drawMs.all(),
       queueMs: stats.queueMs.all(),
     },
   };
@@ -304,9 +359,22 @@ const TRAIL_MS = 1600;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const noteName = (m: number) => `${NOTE_NAMES[m % 12]}${Math.floor(m / 12) - 1}`;
 
+/** Canvas pixel ratio is capped: the camera is 720p, and a full Retina-size glow canvas competes with
+ *  MediaPipe for the same GPU (Faz 1 ölçümünde ~10 ms ek gecikme). */
+const MAX_DPR = 1.25;
+let dpr = Math.min(devicePixelRatio, MAX_DPR);
+
 function draw() {
-  const w = (canvas.width = canvas.clientWidth * devicePixelRatio);
-  const h = (canvas.height = canvas.clientHeight * devicePixelRatio);
+  const t0 = performance.now();
+  dpr = Math.min(devicePixelRatio, MAX_DPR);
+  const cw = Math.round(canvas.clientWidth * dpr), ch = Math.round(canvas.clientHeight * dpr);
+  // Reassigning width/height reallocates the backing store every frame; only do it on resize.
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  const w = cw, h = ch;
+  ctx2d.clearRect(0, 0, w, h);
   ctx2d.save();
   // mirrored, dimmed camera
   ctx2d.translate(w, 0);
@@ -318,7 +386,7 @@ function draw() {
   // pitch lanes
   const cfg = lanesForDrawing.cfg;
   const engaged = views.some((v) => v.phase === "ENGAGED");
-  ctx2d.font = `${11 * devicePixelRatio}px system-ui`;
+  ctx2d.font = `${11 * dpr}px system-ui`;
   for (let i = 0; i <= cfg.lanes; i++) {
     const y = (cfg.bottom - (i / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
     ctx2d.strokeStyle = `rgba(143,211,255,${engaged ? 0.25 : 0.08})`;
@@ -330,7 +398,7 @@ function draw() {
       ctx2d.fillStyle = "rgba(200,220,255,0.6)";
       const mid = (cfg.bottom - ((i + 0.5) / cfg.lanes) * (cfg.bottom - cfg.top)) * h;
       const midi = cfg.rootMidi + Math.floor(i / 5) * 12 + [0, 2, 4, 7, 9][i % 5];
-      ctx2d.fillText(noteName(midi), 8 * devicePixelRatio, mid + 4);
+      ctx2d.fillText(noteName(midi), 8 * dpr, mid + 4);
     }
   }
 
@@ -349,7 +417,7 @@ function draw() {
         const width = b.on ? (pass === 0 ? 26 : 6) : 2;
         const alpha = b.on ? (pass === 0 ? 0.16 : 0.9) : 0.2;
         ctx2d.strokeStyle = b.on ? `hsla(${195 - 40 * (1 - life)}, 95%, ${pass === 0 ? 60 : 82}%, ${alpha * life})` : `rgba(255,255,255,${alpha * life})`;
-        ctx2d.lineWidth = width * devicePixelRatio * (0.35 + 0.65 * life);
+        ctx2d.lineWidth = width * dpr * (0.35 + 0.65 * life);
         ctx2d.beginPath();
         ctx2d.moveTo(a.x * w, a.y * h);
         ctx2d.lineTo(b.x * w, b.y * h);
@@ -363,7 +431,7 @@ function draw() {
   for (const v of views) {
     if (v.landmarks.length) {
       ctx2d.strokeStyle = "rgba(255,255,255,0.35)";
-      ctx2d.lineWidth = 2 * devicePixelRatio;
+      ctx2d.lineWidth = 2 * dpr;
       for (const [i, j] of HAND_EDGES) {
         ctx2d.beginPath();
         ctx2d.moveTo(v.landmarks[i].x * w, v.landmarks[i].y * h);
@@ -371,7 +439,7 @@ function draw() {
         ctx2d.stroke();
       }
     }
-    const x = v.tip.x * w, y = v.tip.y * h, r = 14 * devicePixelRatio;
+    const x = v.tip.x * w, y = v.tip.y * h, r = 14 * dpr;
     ctx2d.beginPath();
     ctx2d.arc(x, y, r, 0, Math.PI * 2);
     if (v.phase === "ENGAGED") {
@@ -388,6 +456,7 @@ function draw() {
       ctx2d.setLineDash([]);
     }
   }
+  stats.drawMs.push(performance.now() - t0);
   requestAnimationFrame(draw);
 }
 
