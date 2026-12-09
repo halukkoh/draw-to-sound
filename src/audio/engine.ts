@@ -2,6 +2,20 @@ import workletUrl from "./engine.worklet.ts?worker&url";
 import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY, nowAbsMs } from "./controlEvents";
 import { toInt16 } from "./sampler";
+import type { InstrumentSpec } from "./slots";
+import type { LoopState } from "./looper";
+
+export interface LoopInfo {
+  state: LoopState;
+  pos: number;
+  beats: number;
+  bars: number;
+  countIn: number;
+  recId: number | null;
+  /** First take: the loop length is still open (ends when record is pressed again). */
+  freeRun: boolean;
+  tracks: { id: number; name: string; muted: boolean; events: number }[];
+}
 
 export interface InstrumentManifest {
   id: string;
@@ -47,6 +61,11 @@ export class AudioEngine {
     this.node.port.postMessage({ type: "ring", sab: this.ring.buffer });
     this.node.port.onmessage = (e) => {
       if (e.data?.type === "step") this.onStep?.(e.data.step, e.data.level);
+      else if (e.data?.type === "loop") {
+        const { type: _t, tracks, ...rest } = e.data;
+        this.loop = { ...this.loop, ...rest, ...(tracks ? { tracks } : {}) };
+        this.onLoop?.(this.loop);
+      }
       else if (e.data?.type === "latency") {
         this.queueLatency.push(...e.data.samples);
         if (this.queueLatency.length > 500) this.queueLatency.splice(0, this.queueLatency.length - 500);
@@ -102,9 +121,17 @@ export class AudioEngine {
     this.node?.port.postMessage({ type: "bpm", bpm });
   }
 
-  /** Switches the engine that answers NOTE_ON. Held notes are released. */
-  selectInstrument(kind: "sampler" | "synth" | "drums", preset?: unknown): void {
-    this.node?.port.postMessage({ type: "select", kind, preset });
+  /** Switches the live instrument. Held notes are released; loop tracks keep their own instruments. */
+  selectInstrument(spec: InstrumentSpec): void {
+    this.node?.port.postMessage({ type: "select", spec });
+  }
+
+  /** Latest looper state from the audio thread. */
+  loop: LoopInfo = { state: "idle", pos: 0, beats: 8, bars: 2, countIn: 0, recId: null, freeRun: false, tracks: [] };
+  onLoop: ((l: LoopInfo) => void) | null = null;
+
+  loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome", args: Record<string, unknown> = {}): void {
+    this.node?.port.postMessage({ type: "loop", action, ...args });
   }
 
   click(): void {

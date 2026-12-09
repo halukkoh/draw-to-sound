@@ -2,7 +2,7 @@
  * Phase 0 lab page: runs spikes S1 (hand tracking), S2 (control queue →
  * AudioWorklet) and S3 (latency measurement aids) together and shows live numbers.
  */
-import { AudioEngine } from "../audio/engine";
+import { AudioEngine, type LoopInfo } from "../audio/engine";
 import { EV, nowAbsMs } from "../audio/controlEvents";
 import type { FromWorker, FrameTimings, PipelineSettings, ToWorker } from "../vision/messages";
 import { loadCalibration, saveCalibration, type Calibration } from "../vision/calibration";
@@ -46,7 +46,54 @@ let inFlight = false;
 let pianoStatus = "yükleniyor…";
 const INSTRUMENT_KEY = "dts.instrument.v1";
 let instrument: InstrumentDef = INSTRUMENTS[0];
-const menu = new RadialMenu(INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })));
+const RECORD_ITEM = "__record";
+const menu = new RadialMenu([
+  ...INSTRUMENTS.map((i) => ({ id: i.id, label: i.name, hue: i.hue })),
+  { id: RECORD_ITEM, label: "● Kayıt", hue: 355 },
+]);
+
+// ---------- looper UI ----------
+let loop: LoopInfo | null = null;
+let loopAt = 0;
+
+function toggleRecord() {
+  engine?.loopCommand("record");
+}
+
+function renderTracks(l: LoopInfo) {
+  const rec = $("loop-rec");
+  const busy = l.state === "countIn" || l.state === "recording";
+  rec.classList.toggle("rec", busy);
+  rec.textContent =
+    l.state === "countIn" ? "Sayım… (iptal)" : l.state === "recording" ? (l.freeRun ? "■ Bitir (döngü uzunluğu)" : "■ Erken bitir") : "● Kaydet";
+  $("loop-tracks").innerHTML = l.tracks
+    .map(
+      (t, i) => `<div class="trk ${t.muted ? "muted" : ""} ${t.id === l.recId ? "rec" : ""}">
+        <span>${i + 1}. ${t.name}${t.id === l.recId ? " · kayıt" : ""}</span>
+        <button data-act="mute" data-id="${t.id}" data-muted="${t.muted ? 0 : 1}">${t.muted ? "Aç" : "Sessiz"}</button>
+        <button data-act="remove" data-id="${t.id}">Sil</button></div>`,
+    )
+    .join("");
+  $("loop-tracks").querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    b.onclick = () => engine.loopCommand(b.dataset.act as "mute" | "remove", { id: Number(b.dataset.id), muted: b.dataset.muted === "1" });
+  });
+}
+
+function bindLoopControls() {
+  $<HTMLButtonElement>("loop-rec").onclick = toggleRecord;
+  $<HTMLButtonElement>("loop-clear").onclick = () => engine.loopCommand("clear");
+  $<HTMLInputElement>("loop-metro").onchange = (e) => engine.loopCommand("metronome", { on: (e.target as HTMLInputElement).checked });
+  let lastTracks = "";
+  engine.onLoop = (l) => {
+    loop = l;
+    loopAt = performance.now();
+    const key = JSON.stringify([l.tracks, l.state, l.recId, l.freeRun]);
+    if (key !== lastTracks) {
+      lastTracks = key;
+      renderTracks(l);
+    }
+  };
+}
 
 /** Groove playhead from the audio thread (drums). */
 let grooveStep = -1;
@@ -58,7 +105,7 @@ function selectInstrument(id: string) {
   const def = instrumentById(id);
   if (!def || !engine) return;
   instrument = def;
-  engine.selectInstrument(def.kind, def.kind === "drums" ? def.kit : def.preset);
+  engine.selectInstrument({ kind: def.kind, name: def.name, preset: def.preset, kit: def.kit });
   applySettings({ pitchMode: def.pitchMode, mode: def.kind === "drums" ? "groove" : "notes" });
   localStorage.setItem(INSTRUMENT_KEY, def.id);
   document.querySelectorAll<HTMLButtonElement>("#instruments button").forEach((b) => b.classList.toggle("on", b.dataset.id === def.id));
@@ -133,6 +180,7 @@ $<HTMLButtonElement>("start").onclick = async () => {
     $("panel").hidden = false;
     bindControls();
     buildInstrumentButtons();
+    bindLoopControls();
     engine.onStep = (step, level) => {
       grooveStep = step;
       grooveLevel = level;
@@ -299,7 +347,8 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
     trails.set(h.id, tr);
   }
   const chosen = menu.update(v, now, canvas.clientWidth / Math.max(1, canvas.clientHeight));
-  if (chosen) selectInstrument(chosen);
+  if (chosen === RECORD_ITEM) toggleRecord();
+  else if (chosen) selectInstrument(chosen);
   if (eventCount > 0 && flashMode && v.some((h) => h.phase === "ENGAGED")) flash();
 }
 
@@ -314,6 +363,10 @@ window.addEventListener("keydown", (e) => {
   if (digit && engine && !(e.target instanceof HTMLInputElement)) {
     const def = INSTRUMENTS[Number(digit[1]) - 1];
     if (def) selectInstrument(def.id);
+    return;
+  }
+  if (e.code === "KeyR" && engine && !(e.target instanceof HTMLInputElement)) {
+    toggleRecord();
     return;
   }
   if (e.code === "Space" && engine) {
@@ -469,6 +522,7 @@ function draw() {
   }
   ctx2d.restore();
 
+  drawLoop(w, h);
   drawMenu(w, h);
 
   // skeletons + cursors
@@ -566,6 +620,61 @@ function drawGroove(w: number, h: number) {
       ctx2d.fillRect(x0 + k * cell + 1, top + r * 9 * dpr, cell - 2, 7 * dpr);
     }
   });
+  ctx2d.restore();
+}
+
+/** Loop bar along the bottom, red frame while recording, big count-in numbers. */
+function drawLoop(w: number, h: number) {
+  if (!loop || (loop.state === "idle" && loop.tracks.length === 0)) return;
+  // interpolate between the ~30 Hz audio-thread updates
+  const bpm = Number($<HTMLInputElement>("bpm").value);
+  const dt = (performance.now() - loopAt) / 1000;
+  const right = DEFAULT_PIPELINE.menuZoneX * w;
+  ctx2d.save();
+  if (loop.state === "countIn") {
+    const n = Math.max(1, Math.ceil(loop.countIn - dt * (bpm / 60)));
+    ctx2d.fillStyle = "rgba(255,110,125,0.9)";
+    ctx2d.textAlign = "center";
+    ctx2d.font = `700 ${120 * dpr}px system-ui`;
+    ctx2d.fillText(String(n), right / 2, h / 2 + 40 * dpr);
+    ctx2d.font = `${16 * dpr}px system-ui`;
+    ctx2d.fillText(`Kayıt başlıyor · ${instrument.name}`, right / 2, h / 2 + 80 * dpr);
+    ctx2d.restore();
+    return;
+  }
+  const live = loop.pos + dt * (bpm / 60);
+  if (loop.freeRun) {
+    // First take: no loop length yet → bar counter instead of a progress bar.
+    const bar = Math.floor(live / 4) + 1;
+    ctx2d.fillStyle = "rgba(255,110,125,0.95)";
+    ctx2d.font = `600 ${14 * dpr}px system-ui`;
+    ctx2d.fillText(`● KAYIT · ${instrument.name} · ${bar}. ölçü — bitirmek için R ya da menüde ● Kayıt`, 12 * dpr, h - 16 * dpr);
+    ctx2d.strokeStyle = "rgba(255,70,95,0.85)";
+    ctx2d.lineWidth = 4 * dpr;
+    ctx2d.strokeRect(2 * dpr, 2 * dpr, w - 4 * dpr, h - 4 * dpr);
+    ctx2d.restore();
+    return;
+  }
+  const pos = live % loop.beats;
+  const y = h - 18 * dpr, x0 = 12 * dpr, x1 = right - 12 * dpr;
+  ctx2d.fillStyle = "rgba(255,255,255,0.12)";
+  ctx2d.fillRect(x0, y, x1 - x0, 6 * dpr);
+  ctx2d.fillStyle = loop.state === "recording" ? "rgba(255,90,110,0.95)" : "rgba(143,211,255,0.9)";
+  ctx2d.fillRect(x0, y, ((x1 - x0) * pos) / loop.beats, 6 * dpr);
+  for (let b = 0; b <= loop.beats; b++) {
+    ctx2d.fillStyle = b % 4 === 0 ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.3)";
+    ctx2d.fillRect(x0 + ((x1 - x0) * b) / loop.beats - dpr, y - (b % 4 === 0 ? 6 : 3) * dpr, 2 * dpr, (b % 4 === 0 ? 12 : 9) * dpr);
+  }
+  ctx2d.font = `${12 * dpr}px system-ui`;
+  ctx2d.fillStyle = "rgba(230,240,255,0.85)";
+  const label =
+    loop.state === "recording" ? `● KAYIT · ${instrument.name} · bir tur sonra katman olarak eklenecek` : `Loop · ${loop.bars} ölçü · ${loop.tracks.length} katman`;
+  ctx2d.fillText(label, x0, y - 10 * dpr);
+  if (loop.state === "recording") {
+    ctx2d.strokeStyle = "rgba(255,70,95,0.85)";
+    ctx2d.lineWidth = 4 * dpr;
+    ctx2d.strokeRect(2 * dpr, 2 * dpr, w - 4 * dpr, h - 4 * dpr);
+  }
   ctx2d.restore();
 }
 
