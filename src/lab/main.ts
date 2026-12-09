@@ -74,8 +74,18 @@ function applySettings(s: PipelineSettings) {
   mainPipeline?.applySettings(currentSettings);
 }
 
+/**
+ * Calibration sets the pinch thresholds. Note lanes keep the full-screen default:
+ * a short measured reach squeezed all 15 lanes into a thin band, which made notes
+ * hard to hit. The lanes only widen when the measured reach is larger than the default.
+ */
 function calibrationSettings(c: Calibration): PipelineSettings {
-  return { pinchOn: c.pinchOn, pinchOff: c.pinchOff, lanesTop: c.top, lanesBottom: c.bottom };
+  return {
+    pinchOn: c.pinchOn,
+    pinchOff: c.pinchOff,
+    lanesTop: Math.min(c.top, DEFAULT_PIPELINE.lanes.top),
+    lanesBottom: Math.max(c.bottom, DEFAULT_PIPELINE.lanes.bottom),
+  };
 }
 
 let calibrating = false;
