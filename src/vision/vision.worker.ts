@@ -40,10 +40,7 @@ self.onmessage = async (e: MessageEvent<ToWorker>) => {
       }
       post({ type: "ready", delegate, initMs: performance.now() - t0 });
     } else if (msg.type === "configure") {
-      const hand = { ...DEFAULT_PIPELINE.hand };
-      if (msg.pinchOn !== undefined) hand.pinchOn = msg.pinchOn;
-      if (msg.pinchOff !== undefined) hand.pinchOff = msg.pinchOff;
-      pipeline.configure({ hand, ...(msg.predictMs !== undefined ? { predictMs: msg.predictMs } : {}) });
+      pipeline.applySettings(msg.settings);
     } else if (msg.type === "frame") {
       const receivedAbsMs = nowAbsMs();
       if (!landmarker) {

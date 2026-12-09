@@ -21,3 +21,10 @@ select, input { font: inherit; }
 #stats { width: 100%; border-collapse: collapse; }
 #stats td { padding: 3px 0; border-bottom: 1px solid #1a1f2c; }
 #stats td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+#coach { position: absolute; left: 50%; bottom: 8%; transform: translateX(-50%); min-width: 420px; max-width: 80%; padding: 18px 24px; border-radius: 16px; background: rgba(8, 10, 18, 0.82); backdrop-filter: blur(8px); text-align: center; border: 1px solid rgba(143, 211, 255, 0.3); }
+.coach-title { font-size: 20px; font-weight: 600; }
+.coach-detail { color: #b8c0d8; margin-top: 6px; }
+.coach-bar { height: 4px; background: #1c2233; border-radius: 2px; margin-top: 12px; overflow: hidden; }
+.coach-bar span { display: block; height: 100%; background: #8fd3ff; }
+.coach-skip { margin-top: 12px; padding: 4px 14px; font-size: 12px; background: transparent; border-color: #445; }
+#panel button { margin: 6px 6px 0 0; }
