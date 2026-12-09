@@ -94,6 +94,11 @@ export class AudioEngine {
     return this.ring.push([type, id, a, b, nowAbsMs()]);
   }
 
+  /** Switches the engine that answers NOTE_ON. Held notes are released. */
+  selectInstrument(kind: "sampler" | "synth", preset?: unknown): void {
+    this.node?.port.postMessage({ type: "select", kind, preset });
+  }
+
   click(): void {
     this.send(EV.CLICK, 0, 0.8);
   }

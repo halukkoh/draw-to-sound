@@ -25,6 +25,8 @@ export interface HandView {
   pinch: number;
   speed: number;
   midi: number | null;
+  /** True while a pinch that started in the menu zone is held: it plays nothing (menu gesture). */
+  silent: boolean;
   landmarks: Pt[];
 }
 
@@ -36,6 +38,10 @@ export interface PipelineConfig {
   fullVelocitySpeed: number;
   /** Constant-velocity extrapolation of the fingertip, ms (latency compensation). */
   predictMs: number;
+  /** restrike: a lane change re-strikes the note (piano); glide: it sends EV.PITCH (synths). */
+  pitchMode: "restrike" | "glide";
+  /** Pinches that start at x > menuZoneX (right screen edge) are reserved for the radial menu. */
+  menuZoneX: number;
 }
 
 export const DEFAULT_PIPELINE: PipelineConfig = {
@@ -44,6 +50,8 @@ export const DEFAULT_PIPELINE: PipelineConfig = {
   lanes: DEFAULT_LANES,
   fullVelocitySpeed: 8,
   predictMs: 30,
+  pitchMode: "restrike",
+  menuZoneX: 0.9,
 };
 
 export type ControlEvent = [type: number, id: number, a: number, b: number];
@@ -54,6 +62,7 @@ interface HandSlot {
   state: HandStateMachine;
   lanes: PitchLanes;
   midi: number | null;
+  silent: boolean;
   lastSeen: number;
   lastTip: Pt;
   handedness: string;
@@ -75,7 +84,12 @@ export class GesturePipeline {
     const lanes = { ...this.cfg.lanes };
     if (s.lanesTop !== undefined) lanes.top = s.lanesTop;
     if (s.lanesBottom !== undefined) lanes.bottom = s.lanesBottom;
-    this.configure({ hand, lanes, ...(s.predictMs !== undefined ? { predictMs: s.predictMs } : {}) });
+    this.configure({
+      hand,
+      lanes,
+      ...(s.predictMs !== undefined ? { predictMs: s.predictMs } : {}),
+      ...(s.pitchMode !== undefined ? { pitchMode: s.pitchMode } : {}),
+    });
   }
 
   get config(): PipelineConfig {
@@ -99,6 +113,7 @@ export class GesturePipeline {
         state: new HandStateMachine(this.cfg.hand),
         lanes: new PitchLanes(this.cfg.lanes),
         midi: null,
+        silent: false,
         lastSeen: 0,
         lastTip: { x: 0.5, y: 0.5 },
         handedness: label,
@@ -132,7 +147,13 @@ export class GesturePipeline {
       s.lastTip = predicted;
 
       const ev = s.state.update(pinch, tMs);
-      if (ev?.type === "engage") {
+      if (ev?.type === "engage" && predicted.x > this.cfg.menuZoneX) {
+        s.silent = true; // menu gesture: no note for this whole pinch
+      } else if (ev?.type === "release" && s.silent) {
+        s.silent = false;
+      } else if (s.silent) {
+        // still holding the menu pinch
+      } else if (ev?.type === "engage") {
         s.lanes.reset();
         s.midi = s.lanes.midi(predicted.y);
         const velocity = Math.min(1, 0.25 + speed / this.cfg.fullVelocitySpeed);
@@ -143,13 +164,17 @@ export class GesturePipeline {
       } else if (s.state.phase === "ENGAGED") {
         const m = s.lanes.midi(predicted.y);
         if (m !== s.midi) {
-          // Phase 0: scale-locked re-strike (piano-like). Legato/glide instruments use EV.PITCH.
-          events.push([EV.NOTE_OFF, id, 0, 0]);
-          events.push([EV.NOTE_ON, id, m, Math.min(1, 0.35 + speed / this.cfg.fullVelocitySpeed)]);
+          if (this.cfg.pitchMode === "glide") {
+            events.push([EV.PITCH, id, m, 0]);
+          } else {
+            // Scale-locked re-strike (piano-like).
+            events.push([EV.NOTE_OFF, id, 0, 0]);
+            events.push([EV.NOTE_ON, id, m, Math.min(1, 0.35 + speed / this.cfg.fullVelocitySpeed)]);
+          }
           s.midi = m;
         }
       }
-      views.push({ id, handedness: label, phase: s.state.phase, tip: predicted, pinch, speed, midi: s.midi, landmarks: h.landmarks });
+      views.push({ id, handedness: label, phase: s.state.phase, tip: predicted, pinch, speed, midi: s.midi, silent: s.silent, landmarks: h.landmarks });
     }
 
     // Hands not seen this frame advance their state machines with `null` (grace / release).
@@ -157,7 +182,8 @@ export class GesturePipeline {
       if (seen.has(label)) continue;
       const ev = s.state.update(null, tMs);
       if (ev?.type === "release") {
-        events.push([EV.NOTE_OFF, this.ids.get(label)!, 0, 0]);
+        if (!s.silent) events.push([EV.NOTE_OFF, this.ids.get(label)!, 0, 0]);
+        s.silent = false;
         s.midi = null;
       }
       if (ev === null && s.state.phase === "ABSENT") {
@@ -165,7 +191,7 @@ export class GesturePipeline {
         s.pinch.reset();
       }
       if (s.state.phase === "GRACE") {
-        views.push({ id: this.ids.get(label)!, handedness: label, phase: "GRACE", tip: s.lastTip, pinch: 0, speed: 0, midi: s.midi, landmarks: [] });
+        views.push({ id: this.ids.get(label)!, handedness: label, phase: "GRACE", tip: s.lastTip, pinch: 0, speed: 0, midi: s.midi, silent: s.silent, landmarks: [] });
       }
     }
     return { events, views };

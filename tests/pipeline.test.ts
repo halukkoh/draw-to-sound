@@ -53,3 +53,38 @@ describe("GesturePipeline", () => {
     expect(offs).toEqual([EV.NOTE_OFF]);
   });
 });
+
+describe("GesturePipeline menu zone and glide", () => {
+  const run = (cfg: Partial<typeof DEFAULT_PIPELINE>, frames: [x: number, y: number, pinch: number][]) => {
+    const p = new GesturePipeline({ ...DEFAULT_PIPELINE, predictMs: 0, ...cfg });
+    const ev: number[][] = [];
+    let t = 0;
+    let last;
+    for (const [x, y, d] of frames) {
+      last = p.process([{ landmarks: hand(x, y, d), handedness: "Right", score: 1 }], (t += 33));
+      ev.push(...last.events);
+    }
+    return { ev, last: last! };
+  };
+
+  it("a pinch that starts at the right edge plays nothing, even when it moves into the play area", () => {
+    const frames: [number, number, number][] = [];
+    for (let i = 0; i < 5; i++) frames.push([0.95, 0.5, 0.08]);
+    for (let i = 0; i < 10; i++) frames.push([0.95, 0.5, 0.005]);
+    for (let i = 0; i < 20; i++) frames.push([0.95 - i * 0.03, 0.3 + i * 0.02, 0.005]);
+    const { ev, last } = run({}, frames);
+    expect(ev).toHaveLength(0);
+    expect(last.views[0].silent).toBe(true);
+  });
+
+  it("glide mode sends PITCH instead of re-striking", () => {
+    const frames: [number, number, number][] = [];
+    for (let i = 0; i < 5; i++) frames.push([0.5, 0.7, 0.08]);
+    for (let i = 0; i < 5; i++) frames.push([0.5, 0.7, 0.005]);
+    for (let i = 0; i < 30; i++) frames.push([0.5, 0.7 - i * 0.015, 0.005]);
+    const { ev } = run({ pitchMode: "glide" }, frames);
+    expect(ev.filter((e) => e[0] === EV.NOTE_ON)).toHaveLength(1);
+    expect(ev.filter((e) => e[0] === EV.PITCH).length).toBeGreaterThan(2);
+    expect(ev.filter((e) => e[0] === EV.NOTE_OFF)).toHaveLength(0);
+  });
+});

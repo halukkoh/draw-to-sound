@@ -12,6 +12,7 @@ export interface PipelineSettings {
   pinchOff?: number;
   lanesTop?: number;
   lanesBottom?: number;
+  pitchMode?: "restrike" | "glide";
 }
 
 export interface FrameTimings {

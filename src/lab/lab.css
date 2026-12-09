@@ -28,3 +28,7 @@ select, input { font: inherit; }
 .coach-bar span { display: block; height: 100%; background: #8fd3ff; }
 .coach-skip { margin-top: 12px; padding: 4px 14px; font-size: 12px; background: transparent; border-color: #445; }
 #panel button { margin: 6px 6px 0 0; }
+
+.instruments { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.instruments button { font-size: 12px; padding: 4px 8px; opacity: 0.7; }
+.instruments button.on { opacity: 1; outline: 2px solid #8fd3ff; }
