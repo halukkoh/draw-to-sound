@@ -32,3 +32,13 @@ select, input { font: inherit; }
 .instruments { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
 .instruments button { font-size: 12px; padding: 4px 8px; opacity: 0.7; }
 .instruments button.on { opacity: 1; outline: 2px solid #8fd3ff; }
+
+.loop-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+.loop-row button { padding: 5px 12px; font-size: 12px; margin: 0; }
+#loop-rec.rec { background: #7a1020; border-color: #ff6b7d; }
+.loop-tracks { display: flex; flex-direction: column; gap: 3px; margin: 6px 0; font-size: 12px; }
+.loop-tracks .trk { display: flex; gap: 6px; align-items: center; }
+.loop-tracks .trk span { flex: 1; }
+.loop-tracks .trk.rec span { color: #ff8a98; }
+.loop-tracks .trk.muted span { opacity: 0.4; text-decoration: line-through; }
+.loop-tracks button { padding: 2px 8px; font-size: 11px; margin: 0; }

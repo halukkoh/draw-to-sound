@@ -1,15 +1,15 @@
 /// <reference lib="es2022" />
 /**
- * Phase 0 audio engine (spike S2). Drains the control ring every render
- * quantum. Plays the multi-sampled instrument once zones arrive from the main
- * thread; until then (or if loading fails) falls back to a small additive voice.
+ * Audio engine worklet. Drains the control ring every render quantum and feeds
+ * the live instrument slot and the looper. The shared piano sampler is rendered
+ * once; synth and drum slots render per instance (live + one per loop track).
  * The production core will move to WASM (spec 06).
  */
 import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY } from "./controlEvents";
 import { Sampler } from "./sampler";
-import { Synth, type SynthPreset } from "./synth";
-import { DrumSynth, GrooveSequencer, type DrumKit } from "./drums";
+import { makeSlot, type InstrumentSpec, type Slot, type SlotContext } from "./slots";
+import { Looper, type LoopTick } from "./looper";
 
 declare const sampleRate: number;
 declare const currentFrame: number;
@@ -18,101 +18,95 @@ declare class AudioWorkletProcessor {
   readonly port: MessagePort;
 }
 
-interface Voice {
-  id: number;
-  freq: number;
-  targetFreq: number;
-  phase: number;
-  gain: number;
-  velocity: number;
-  releasing: boolean;
-  active: boolean;
-  age: number;
-}
-
-const MAX_VOICES = 16;
-const PARTIALS = [1, 0.5, 0.25, 0.12, 0.06];
-const ATTACK = 0.004;
-const DECAY_PER_SEC = 0.35; // gentle sustain decay so held notes feel like a struck tone
-const RELEASE_SEC = 0.35;
-const GLIDE_SEC = 0.03;
-
-const midiToHz = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
+const PIANO: InstrumentSpec = { kind: "sampler", name: "Grand Piano" };
 
 class EngineProcessor extends AudioWorkletProcessor {
   private ring: SpscRing | null = null;
   private rec = new Float64Array(RECORD_SIZE);
-  private voices: Voice[] = Array.from({ length: MAX_VOICES }, (_, i) => ({
-    id: -1, freq: 440, targetFreq: 440, phase: 0, gain: 0, velocity: 0,
-    releasing: false, active: false, age: i,
-  }));
   private clickRemaining = 0;
   private clickGain = 0;
   private expression = 1;
   private latencies: number[] = [];
-  private sampler = new Sampler({ maxVoices: 48, releaseSec: 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
+  private sampler = new Sampler({ maxVoices: 64, releaseSec: 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
   private allLayers: number[] = [];
-  /** Which engine answers NOTE_ON: the multi-sampler (with additive fallback) or the synth. */
-  private active: "sampler" | "synth" | "drums" = "sampler";
-  private synth: Synth | null = null;
-  private drums: DrumSynth | null = null;
-  private groove: GrooveSequencer | null = null;
+  private bpm = 100;
+  private ctx: SlotContext;
+  private live: Slot;
+  private looper: Looper;
+  private ticks: { at: number; t: number; accent: boolean }[] = [];
+  private lastPost = 0;
+  private tracksDirty = true;
   private R = new Float32Array(128);
   private mono = new Float32Array(128);
 
   constructor() {
     super();
+    this.ctx = {
+      sampleRate,
+      sampler: () => this.sampler,
+      layers: () => this.allLayers,
+      barPos: () => this.looper.barPos(),
+      bpm: () => this.bpm,
+    };
+    // Only the live drum slot reports steps (for the on-screen bar).
+    this.live = makeSlot(PIANO, { ...this.ctx, onStep: this.postStep });
+    this.looper = new Looper(sampleRate, (spec, id) => makeSlot(spec, this.ctx, id * 1000));
+
     this.port.onmessage = (e: MessageEvent) => {
       const d = e.data;
-      if (d?.type === "ring") this.ring = new SpscRing(d.sab, RING_CAPACITY, RECORD_SIZE);
-      else if (d?.type === "instrument") {
-        this.allLayers = d.layers;
-        this.sampler = new Sampler({ maxVoices: 48, releaseSec: d.release ?? 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
-      } else if (d?.type === "select") {
-        this.allNotesOff();
-        this.active = d.kind;
-        if (d.kind === "synth") {
-          const preset = d.preset as SynthPreset;
-          if (this.synth) this.synth.setPreset(preset);
-          else this.synth = new Synth(sampleRate, preset);
-        } else if (d.kind === "drums") {
-          const kit = d.preset as DrumKit;
-          if (this.drums) this.drums.setKit(kit);
-          else {
-            this.drums = new DrumSynth(sampleRate, kit);
-            this.groove = new GrooveSequencer(sampleRate, this.drums);
-            this.groove.onStep = (step, level) => this.port.postMessage({ type: "step", step, level });
-          }
-        }
-      } else if (d?.type === "bpm") {
-        if (this.groove) this.groove.bpm = d.bpm;
-        this.bpm = d.bpm;
-      } else if (d?.type === "zone") {
-        this.sampler.addZone({ root: d.root, layer: d.layer, sampleRate: d.sampleRate, left: d.left, right: d.right });
+      switch (d?.type) {
+        case "ring":
+          this.ring = new SpscRing(d.sab, RING_CAPACITY, RECORD_SIZE);
+          break;
+        case "instrument":
+          this.allLayers = d.layers;
+          this.sampler = new Sampler({ maxVoices: 64, releaseSec: d.release ?? 0.45, stealFadeSec: 0.005, outputRate: sampleRate });
+          break;
+        case "zone":
+          this.sampler.addZone({ root: d.root, layer: d.layer, sampleRate: d.sampleRate, left: d.left, right: d.right });
+          break;
+        case "select":
+          this.live.allOff();
+          this.live = makeSlot(d.spec as InstrumentSpec, { ...this.ctx, onStep: this.postStep });
+          break;
+        case "bpm":
+          this.bpm = d.bpm;
+          this.looper.bpm = d.bpm;
+          break;
+        case "loop":
+          this.loopCommand(d);
+          break;
       }
     };
   }
 
-  private noteOn(id: number, midi: number, vel: number) {
-    let v = this.voices.find((x) => x.active && x.id === id && !x.releasing);
-    if (!v) v = this.voices.find((x) => !x.active);
-    if (!v) v = this.voices.reduce((a, b) => (a.gain < b.gain ? a : b)); // steal quietest
-    v.id = id;
-    v.freq = v.targetFreq = midiToHz(midi);
-    v.velocity = Math.max(0.05, Math.min(1, vel));
-    v.releasing = false;
-    v.active = true;
-    v.phase = 0;
-    v.gain = 0;
-  }
+  private postStep = (step: number, level: number) => this.port.postMessage({ type: "step", step, level });
 
-  private bpm = 100;
-
-  private allNotesOff() {
-    this.groove?.stop();
-    this.sampler.allOff();
-    this.synth?.allOff();
-    for (const v of this.voices) v.releasing = true;
+  private loopCommand(d: { action: string; id?: number; muted?: boolean; bars?: number; on?: boolean }) {
+    const L = this.looper;
+    switch (d.action) {
+      case "record":
+        if (L.state === "countIn" || L.state === "armed" || L.state === "recording") L.cancel();
+        else L.requestRecord(this.live.spec);
+        break;
+      case "clear":
+        L.clear();
+        break;
+      case "mute":
+        L.setMuted(d.id!, !!d.muted);
+        break;
+      case "remove":
+        L.remove(d.id!);
+        break;
+      case "bars":
+        if (L.tracks.length === 0 && d.bars) L.bars = d.bars;
+        break;
+      case "metronome":
+        L.metronome = !!d.on;
+        break;
+    }
+    this.tracksDirty = true;
+    this.postLoop(true);
   }
 
   private drain(arrivalAbsMs: number) {
@@ -123,31 +117,59 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (sentAt > 0) this.latencies.push(arrivalAbsMs - sentAt);
       switch (type) {
         case EV.NOTE_ON:
-          if (this.active === "drums" && this.groove) {
-            this.groove.bpm = this.bpm;
-            this.groove.start(a, b);
-          }
-          else if (this.active === "synth" && this.synth) this.synth.noteOn(id, a, b);
-          else if (!this.sampler.noteOn(id, a, b, this.allLayers)) this.noteOn(id, a, b);
-          break;
         case EV.NOTE_OFF:
-          this.sampler.noteOff(id);
-          this.synth?.noteOff(id);
-          if (this.active === "drums") this.groove?.release();
-          for (const v of this.voices) if (v.active && v.id === id) v.releasing = true;
+        case EV.PITCH: {
+          const wasRecording = this.looper.recording;
+          this.live.event(type, id, a, b);
+          this.looper.record(type, id, a, b);
+          if (wasRecording && type === EV.NOTE_ON) this.tracksDirty = true;
           break;
-        case EV.PITCH:
-          this.synth?.pitch(id, a);
-          if (this.active === "drums") this.groove?.setLevel(a);
-          for (const v of this.voices) if (v.active && v.id === id && !v.releasing) v.targetFreq = midiToHz(a);
+        }
+        case EV.EXPRESSION:
+          this.expression = Math.max(0, Math.min(1, a));
           break;
-        case EV.EXPRESSION: this.expression = Math.max(0, Math.min(1, a)); break;
-        case EV.CLICK: this.clickRemaining = Math.round(sampleRate * 0.012); this.clickGain = a || 0.8; break;
+        case EV.CLICK:
+          this.clickRemaining = Math.round(sampleRate * 0.012);
+          this.clickGain = a || 0.8;
+          break;
         case EV.ALL_OFF:
-          this.allNotesOff();
+          this.live.allOff();
           break;
       }
     }
+  }
+
+  private postLoop(force = false) {
+    const L = this.looper;
+    if (!force && currentFrame - this.lastPost < sampleRate / 30) return;
+    this.lastPost = currentFrame;
+    const msg: Record<string, unknown> = {
+      type: "loop",
+      state: L.state,
+      pos: L.pos,
+      beats: L.loopBeats,
+      bars: L.bars,
+      countIn: L.countIn,
+      recId: L.recording?.id ?? null,
+    };
+    if (this.tracksDirty) {
+      msg.tracks = L.tracks.map((t) => ({ id: t.id, name: t.name, muted: t.muted, events: t.events.length / 5 }));
+      this.tracksDirty = false;
+    }
+    this.port.postMessage(msg);
+  }
+
+  private renderTicks(mono: Float32Array, newTicks: LoopTick[]) {
+    for (const t of newTicks) this.ticks.push({ at: t.offset, t: 0, accent: t.accent });
+    const dur = 0.035 * sampleRate;
+    for (const k of this.ticks) {
+      const f = k.accent ? 1500 : 1000;
+      for (let i = k.at; i < mono.length && k.t < dur; i++, k.t++) {
+        mono[i] += Math.sin((2 * Math.PI * f * k.t) / sampleRate) * Math.exp(-k.t / (0.008 * sampleRate)) * (k.accent ? 0.35 : 0.22);
+      }
+      k.at = 0;
+    }
+    this.ticks = this.ticks.filter((k) => k.t < dur);
   }
 
   process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
@@ -161,46 +183,20 @@ class EngineProcessor extends AudioWorkletProcessor {
     const R = out[1] ?? this.R; // mono output → render the right channel into scratch
     // Wall clock is not exposed in AudioWorkletGlobalScope in every browser; Date.now() is.
     this.drain(Date.now());
+    const prevState = this.looper.state;
+    const ticks = this.looper.advance(n);
+    if (this.looper.state !== prevState) this.tracksDirty = true;
 
     L.fill(0);
     R.fill(0);
     const mono = this.mono;
     mono.fill(0);
 
-    // 1) Multi-sampled instrument (stereo).
     this.sampler.render(L, R);
+    this.live.render(mono, L, R);
+    for (const t of this.looper.tracks) t.slot.render(mono, L, R);
+    this.renderTicks(mono, ticks);
 
-    // 2) Fallback additive voices (mono) — only used before samples have loaded.
-    const dt = 1 / sampleRate;
-    const atk = dt / ATTACK;
-    const rel = dt / RELEASE_SEC;
-    const decay = 1 - DECAY_PER_SEC * dt;
-    const glide = 1 - Math.exp(-dt / GLIDE_SEC);
-    for (const v of this.voices) {
-      if (!v.active) continue;
-      for (let i = 0; i < n; i++) {
-        if (v.releasing) {
-          v.gain -= rel;
-          if (v.gain <= 0) { v.gain = 0; v.active = false; break; }
-        } else if (v.gain < 1) {
-          v.gain = Math.min(1, v.gain + atk);
-        }
-        if (!v.releasing) v.gain *= decay;
-        v.freq += (v.targetFreq - v.freq) * glide;
-        v.phase += (2 * Math.PI * v.freq) / sampleRate;
-        if (v.phase > 2 * Math.PI) v.phase -= 2 * Math.PI;
-        let s = 0;
-        for (let p = 0; p < PARTIALS.length; p++) s += PARTIALS[p] * Math.sin(v.phase * (p + 1));
-        mono[i] += s * v.gain * v.velocity * 0.18;
-      }
-    }
-
-    // 3) Synth (mono).
-    this.synth?.render(mono);
-    if (this.groove) this.groove.render(mono);
-    else this.drums?.render(mono);
-
-    // 4) Latency-test click (mono).
     if (this.clickRemaining > 0) {
       const c = Math.min(this.clickRemaining, n);
       for (let i = 0; i < c; i++) mono[i] += (Math.random() * 2 - 1) * this.clickGain;
@@ -214,6 +210,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       R[i] = Math.tanh((R[i] + mono[i]) * g);
     }
 
+    this.postLoop(this.tracksDirty);
     if (this.latencies.length >= 16 || (this.latencies.length > 0 && currentFrame % (sampleRate / 2) < n)) {
       this.port.postMessage({ type: "latency", samples: this.latencies });
       this.latencies = [];

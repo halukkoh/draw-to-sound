@@ -84,3 +84,28 @@ describe("GrooveSequencer", () => {
     expect(steps[steps.length - 1]).toBe(15);
   });
 });
+
+describe("GrooveSequencer.alignTo", () => {
+  const kit = INSTRUMENTS.find((d) => d.kind === "drums")!.kit!;
+  it("locks to the bar grid: on a step fires now, between steps waits for the next one", () => {
+    const g = new GrooveSequencer(SR, new DrumSynth(SR, kit));
+    g.bpm = 120;
+    g.swing = 0;
+    const base = (60 / 120 / 4) * SR; // 6000 samples per 16th
+    const steps: number[] = [];
+    g.onStep = (s) => steps.push(s);
+    g.start(1, 1, 4 * base + 10); // just after step 4
+    g.render(new Float32Array(128));
+    expect(steps).toEqual([4]);
+    const h = new GrooveSequencer(SR, new DrumSynth(SR, kit));
+    h.bpm = 120;
+    h.swing = 0;
+    const hs: number[] = [];
+    h.onStep = (s) => hs.push(s);
+    h.start(1, 1, 4 * base + base / 2); // halfway to step 5
+    h.render(new Float32Array(128));
+    expect(hs).toEqual([]);
+    for (let i = 0; i < 30; i++) h.render(new Float32Array(128));
+    expect(hs).toEqual([5]);
+  });
+});

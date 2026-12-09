@@ -35,6 +35,14 @@
       <label>Pinch aç <input id="pinch-on" type="range" min="10" max="40" value="25" /><span id="pinch-on-v">0.25</span></label>
       <label>Pinch kapa <input id="pinch-off" type="range" min="20" max="60" value="40" /><span id="pinch-off-v">0.40</span></label>
       <div id="instruments" class="instruments"></div>
+      <h2>Loop</h2>
+      <div class="loop-row">
+        <button id="loop-rec" title="Kısayol: R · Menüde: ● Kayıt">● Kaydet</button>
+        <button id="loop-clear">Temizle</button>
+        <label>Uzunluk <select id="loop-bars"><option value="1">1 ölçü</option><option value="2" selected>2 ölçü</option><option value="4">4 ölçü</option></select></label>
+        <label><input id="loop-metro" type="checkbox" checked /> Metronom</label>
+      </div>
+      <div id="loop-tracks" class="loop-tracks"></div>
       <label class="row">Kamera <select id="camera"></select></label>
       <label><input id="flash-mode" type="checkbox" /> Gecikme testi: nota başında ekranı parlat</label>
       <p class="hint">Boşluk tuşu = tık + parlama (yalnızca ses yolu ölçümü).</p>

@@ -190,8 +190,11 @@ export class GrooveSequencer {
 
   constructor(private sampleRate: number, private drums: DrumSynth) {}
 
-  /** Pinch: start (or keep) the groove at `level`. */
-  start(level: number, velocity: number): void {
+  /**
+   * Pinch: start (or keep) the groove at `level`. With `barPos` (samples since the
+   * transport's bar start) the groove locks to the loop grid instead of starting at step 0.
+   */
+  start(level: number, velocity: number, barPos?: number): void {
     this.accent = Math.max(0.3, Math.min(1, velocity));
     this.stopAtBarEnd = false;
     if (this.playing) {
@@ -200,9 +203,37 @@ export class GrooveSequencer {
     }
     this.playing = true;
     this.level = this.clampLevel(level);
-    this.step = 0;
-    this.untilNext = 0; // first step fires immediately → no added latency
     this.crashNext = true;
+    if (barPos === undefined) {
+      this.step = 0;
+      this.untilNext = 0; // first step fires immediately → no added latency
+    } else {
+      this.alignTo(barPos);
+    }
+  }
+
+  /** Puts the step clock on the bar grid. A step that began < 30 ms ago fires now (feels on time). */
+  alignTo(barPos: number): void {
+    const base = (60 / this.bpm / 4) * this.sampleRate;
+    const pair = 2 * base;
+    const first = base * (1 + this.swing);
+    const p = ((barPos % (16 * base)) + 16 * base) % (16 * base);
+    const pairIdx = Math.floor(p / pair);
+    const inPair = p - pairIdx * pair;
+    const late = 0.03 * this.sampleRate;
+    if (inPair < late) {
+      this.step = (pairIdx * 2) % 16;
+      this.untilNext = 0;
+    } else if (inPair < first) {
+      this.step = (pairIdx * 2 + 1) % 16;
+      this.untilNext = first - inPair;
+    } else if (inPair - first < late) {
+      this.step = (pairIdx * 2 + 1) % 16;
+      this.untilNext = 0;
+    } else {
+      this.step = (pairIdx * 2 + 2) % 16;
+      this.untilNext = pair - inPair;
+    }
   }
 
   setLevel(level: number): void {
