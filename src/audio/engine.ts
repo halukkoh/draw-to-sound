@@ -12,6 +12,8 @@ export interface LoopInfo {
   bars: number;
   countIn: number;
   recId: number | null;
+  /** First take: the loop length is still open (ends when record is pressed again). */
+  freeRun: boolean;
   tracks: { id: number; name: string; muted: boolean; events: number }[];
 }
 
@@ -125,7 +127,7 @@ export class AudioEngine {
   }
 
   /** Latest looper state from the audio thread. */
-  loop: LoopInfo = { state: "idle", pos: 0, beats: 8, bars: 2, countIn: 0, recId: null, tracks: [] };
+  loop: LoopInfo = { state: "idle", pos: 0, beats: 8, bars: 2, countIn: 0, recId: null, freeRun: false, tracks: [] };
   onLoop: ((l: LoopInfo) => void) | null = null;
 
   loopCommand(action: "record" | "clear" | "mute" | "remove" | "bars" | "metronome", args: Record<string, unknown> = {}): void {

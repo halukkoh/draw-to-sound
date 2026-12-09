@@ -39,6 +39,18 @@ const runBeats = (l: Looper, beats: number) => {
 const piano: InstrumentSpec = { kind: "sampler", name: "Grand Piano" };
 
 describe("Looper", () => {
+  /** Count-in, then a first take with one note on beat 1, stopped after `stopAt` beats. */
+  function firstTake(l: Looper, stopAt: number) {
+    l.requestRecord(piano);
+    runBeats(l, 4); // count-in
+    runBeats(l, 1);
+    l.record(EV.NOTE_ON, 0, 64, 0.8);
+    runBeats(l, 0.5);
+    l.record(EV.NOTE_OFF, 0, 0, 0);
+    runBeats(l, stopAt - 1.5);
+    l.cancel(); // record pressed again
+  }
+
   it("counts in one bar with 4 clicks, then records", () => {
     const { l } = setup();
     expect(l.requestRecord(piano)).toBe(true);
@@ -47,23 +59,30 @@ describe("Looper", () => {
     expect(ticks).toHaveLength(4);
     runBeats(l, 0.2);
     expect(l.state).toBe("recording");
+    expect(l.freeRun).toBe(true);
     expect(l.tracks).toHaveLength(1);
+  });
+
+  it("the first take sets the loop length, rounded to whole bars", () => {
+    const { l } = setup();
+    firstTake(l, 8.3); // stopped just after 2 bars
+    expect(l.bars).toBe(2);
+    expect(l.state).toBe("playing");
+    const { l: l2 } = setup();
+    firstTake(l2, 7.2); // stopped a bit early → recording runs to the end of bar 2
+    expect(l2.bars).toBe(2);
+    expect(l2.state).toBe("recording");
+    runBeats(l2, 1);
+    expect(l2.state).toBe("playing");
   });
 
   it("plays recorded notes back at the same loop position on the next pass", () => {
     const { l, slots } = setup();
-    l.requestRecord(piano);
-    runBeats(l, 4); // count-in
-    runBeats(l, 1); // beat 1 of the loop
-    const at = l.pos;
-    l.record(EV.NOTE_ON, 0, 64, 0.8);
-    runBeats(l, 1);
-    l.record(EV.NOTE_OFF, 0, 0, 0);
-    runBeats(l, 2.1); // loop wraps → recording ends
+    firstTake(l, 4);
+    runBeats(l, 0.1);
     expect(l.state).toBe("playing");
-    expect(slots[0].played).toHaveLength(0);
-    // advance to just past the recorded beat on the second pass
-    while (l.pos < at + 0.01) l.advance(BLOCK);
+    expect(l.bars).toBe(1);
+    while (l.pos < 1.01) l.advance(BLOCK);
     expect(slots[0].played[0]).toEqual([EV.NOTE_ON, 0, 64, 0.8]);
   });
 
@@ -72,38 +91,43 @@ describe("Looper", () => {
     l.requestRecord(piano);
     runBeats(l, 4.5);
     l.record(EV.NOTE_ON, 1, 60, 1);
-    runBeats(l, 4); // through the wrap without releasing
-    runBeats(l, 4); // full second pass
+    runBeats(l, 3);
+    l.cancel(); // 1 bar loop, note still held
+    runBeats(l, 4);
+    runBeats(l, 4);
     const types = slots[0].played.map((e) => e[0]);
     expect(types).toContain(EV.NOTE_ON);
     expect(types).toContain(EV.NOTE_OFF);
   });
 
-  it("a second recording waits for the loop start and becomes another track", () => {
+  it("later takes wait for the loop start and record exactly one loop on a new track", () => {
     const { l } = setup();
-    l.requestRecord(piano);
-    runBeats(l, 4.5);
-    l.record(EV.NOTE_ON, 0, 60, 1);
-    runBeats(l, 4);
+    firstTake(l, 8);
+    runBeats(l, 0.5);
     expect(l.state).toBe("playing");
-    expect(l.requestRecord({ kind: "synth", name: "Analog Lead" })).toBe(true);
+    expect(l.requestRecord({ kind: "synth", name: "Synth Bass" })).toBe(true);
     expect(l.state).toBe("armed");
-    runBeats(l, 4);
+    runBeats(l, 8);
     expect(l.state).toBe("recording");
-    expect(l.tracks.map((t) => t.name)).toEqual(["Grand Piano", "Analog Lead"]);
+    expect(l.freeRun).toBe(false);
+    l.record(EV.NOTE_ON, 0, 40, 1);
+    runBeats(l, 8);
+    expect(l.state).toBe("playing");
+    expect(l.tracks.map((t) => t.name)).toEqual(["Grand Piano", "Synth Bass"]);
+    expect(l.bars).toBe(2);
   });
 
   it("drops an empty take, and mute / remove / clear work", () => {
     const { l, slots } = setup();
     l.requestRecord(piano);
     runBeats(l, 8.5);
+    l.cancel();
+    runBeats(l, 4);
     expect(l.tracks).toHaveLength(0);
     expect(l.state).toBe("idle");
 
-    l.requestRecord(piano);
-    runBeats(l, 4.5);
-    l.record(EV.NOTE_ON, 0, 60, 1);
-    runBeats(l, 4);
+    firstTake(l, 4);
+    runBeats(l, 0.1);
     const id = l.tracks[0].id;
     l.setMuted(id, true);
     const before = slots[1].played.length;
@@ -116,20 +140,16 @@ describe("Looper", () => {
 
   it("keeps positions in beats: a tempo change keeps events in place musically", () => {
     const { l, slots } = setup();
-    l.requestRecord(piano);
-    runBeats(l, 4);
-    runBeats(l, 2); // beat 2
-    l.record(EV.NOTE_ON, 0, 67, 1);
-    runBeats(l, 2.1);
+    firstTake(l, 4);
+    runBeats(l, 0.1);
     l.bpm = 60;
-    // at 60 BPM a beat is 1 s; the note must come back at beat 2 of the loop
     let fired = -1;
     for (let i = 0; i < (SR * 4) / BLOCK; i++) {
       const p = l.pos;
       l.advance(BLOCK);
       if (fired < 0 && slots[0].played.length) fired = p;
     }
-    expect(fired).toBeGreaterThan(1.9);
-    expect(fired).toBeLessThan(2.05);
+    expect(fired).toBeGreaterThan(0.9);
+    expect(fired).toBeLessThan(1.05);
   });
 });

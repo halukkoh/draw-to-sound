@@ -151,6 +151,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       bars: L.bars,
       countIn: L.countIn,
       recId: L.recording?.id ?? null,
+      freeRun: L.freeRun,
     };
     if (this.tracksDirty) {
       msg.tracks = L.tracks.map((t) => ({ id: t.id, name: t.name, muted: t.muted, events: t.events.length / 5 }));

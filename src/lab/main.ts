@@ -64,8 +64,8 @@ function renderTracks(l: LoopInfo) {
   const rec = $("loop-rec");
   const busy = l.state === "countIn" || l.state === "armed" || l.state === "recording";
   rec.classList.toggle("rec", busy);
-  rec.textContent = l.state === "countIn" ? "Sayım… (iptal)" : l.state === "armed" ? "Bekliyor… (iptal)" : l.state === "recording" ? "■ Kaydı bitir" : "● Kaydet";
-  $<HTMLSelectElement>("loop-bars").disabled = l.tracks.length > 0;
+  rec.textContent =
+    l.state === "countIn" ? "Sayım… (iptal)" : l.state === "armed" ? "Bekliyor… (iptal)" : l.state === "recording" ? (l.freeRun ? "■ Bitir (döngü uzunluğu)" : "■ Erken bitir") : "● Kaydet";
   $("loop-tracks").innerHTML = l.tracks
     .map(
       (t, i) => `<div class="trk ${t.muted ? "muted" : ""} ${t.id === l.recId ? "rec" : ""}">
@@ -82,13 +82,12 @@ function renderTracks(l: LoopInfo) {
 function bindLoopControls() {
   $<HTMLButtonElement>("loop-rec").onclick = toggleRecord;
   $<HTMLButtonElement>("loop-clear").onclick = () => engine.loopCommand("clear");
-  $<HTMLSelectElement>("loop-bars").onchange = (e) => engine.loopCommand("bars", { bars: Number((e.target as HTMLSelectElement).value) });
   $<HTMLInputElement>("loop-metro").onchange = (e) => engine.loopCommand("metronome", { on: (e.target as HTMLInputElement).checked });
   let lastTracks = "";
   engine.onLoop = (l) => {
     loop = l;
     loopAt = performance.now();
-    const key = JSON.stringify([l.tracks, l.state, l.recId]);
+    const key = JSON.stringify([l.tracks, l.state, l.recId, l.freeRun]);
     if (key !== lastTracks) {
       lastTracks = key;
       renderTracks(l);
@@ -643,7 +642,20 @@ function drawLoop(w: number, h: number) {
     ctx2d.restore();
     return;
   }
-  const pos = (loop.pos + dt * (bpm / 60)) % loop.beats;
+  const live = loop.pos + dt * (bpm / 60);
+  if (loop.freeRun) {
+    // First take: no loop length yet → bar counter instead of a progress bar.
+    const bar = Math.floor(live / 4) + 1;
+    ctx2d.fillStyle = "rgba(255,110,125,0.95)";
+    ctx2d.font = `600 ${14 * dpr}px system-ui`;
+    ctx2d.fillText(`● KAYIT · ${instrument.name} · ${bar}. ölçü — bitirmek için R ya da menüde ● Kayıt`, 12 * dpr, h - 16 * dpr);
+    ctx2d.strokeStyle = "rgba(255,70,95,0.85)";
+    ctx2d.lineWidth = 4 * dpr;
+    ctx2d.strokeRect(2 * dpr, 2 * dpr, w - 4 * dpr, h - 4 * dpr);
+    ctx2d.restore();
+    return;
+  }
+  const pos = live % loop.beats;
   const y = h - 18 * dpr, x0 = 12 * dpr, x1 = right - 12 * dpr;
   ctx2d.fillStyle = "rgba(255,255,255,0.12)";
   ctx2d.fillRect(x0, y, x1 - x0, 6 * dpr);
@@ -656,7 +668,7 @@ function drawLoop(w: number, h: number) {
   ctx2d.font = `${12 * dpr}px system-ui`;
   ctx2d.fillStyle = "rgba(230,240,255,0.85)";
   const label =
-    loop.state === "recording" ? `● KAYIT · ${instrument.name}` : loop.state === "armed" ? "Kayıt döngü başında başlayacak…" : `Loop · ${loop.tracks.length} katman`;
+    loop.state === "recording" ? `● KAYIT · ${instrument.name}` : loop.state === "armed" ? "Kayıt döngü başında başlayacak…" : `Loop · ${loop.bars} ölçü · ${loop.tracks.length} katman`;
   ctx2d.fillText(label, x0, y - 10 * dpr);
   if (loop.state === "recording") {
     ctx2d.strokeStyle = "rgba(255,70,95,0.85)";

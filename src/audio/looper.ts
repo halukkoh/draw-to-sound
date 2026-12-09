@@ -5,14 +5,18 @@
  * of breaking it. Events are recorded when they reach the audio thread, i.e. at the
  * moment the player heard them: playback reproduces exactly what was heard.
  *
- * Flow: record → (no loop yet) 1-bar count-in → record `bars` bars → track loops.
- * Record again while looping → waits for the loop start, then overdubs a new track.
+ * Flow: the first take sets the loop length. Record → 1-bar count-in → play as
+ * long as you like → record again to stop: the length is rounded to whole bars
+ * and the take starts looping. Every later take waits for the loop start and
+ * records exactly one loop on a new track.
  */
 import { EV } from "./controlEvents";
 import type { InstrumentSpec, Slot } from "./slots";
 
 export type LoopState = "idle" | "countIn" | "armed" | "recording" | "playing";
 export const MAX_TRACKS = 8;
+/** The first (free-length) take stops by itself after this many bars. */
+export const MAX_BARS = 16;
 const BEATS_PER_BAR = 4;
 
 export interface LoopTrack {
@@ -43,6 +47,8 @@ export class Looper {
   private rec: LoopTrack | null = null;
   private pending: InstrumentSpec | null = null;
   private nextId = 1;
+  /** True while the first take is recording and the loop length is still open. */
+  freeRun = false;
   private heldDuringRec = new Map<number, number>(); // voice id → last pitch event
 
   constructor(
@@ -82,18 +88,35 @@ export class Looper {
     return true;
   }
 
-  /** Cancels a count-in / armed recording, or ends the current recording early (keeps it). */
+  /**
+   * Record pressed again: cancels a count-in / armed take; on the first take it sets
+   * the loop length (rounded to whole bars); on later takes it ends the take early.
+   */
   cancel(): void {
     if (this.state === "countIn") this.state = "idle";
     else if (this.state === "armed") this.state = "playing";
+    else if (this.state === "recording" && this.freeRun) this.closeFreeRun();
     else if (this.state === "recording") this.finishRecording();
     this.pending = null;
+  }
+
+  /** Fixes the loop length from the first take. A late stop wraps the extra beats to the loop start. */
+  private closeFreeRun(): void {
+    this.freeRun = false;
+    this.bars = Math.max(1, Math.min(MAX_BARS, Math.round(this.pos / BEATS_PER_BAR)));
+    const len = this.loopBeats;
+    if (this.pos < len) return; // keep recording until the bar ends, then loop
+    const e = this.rec!.events;
+    for (let i = 0; i < e.length; i += 5) if (e[i] >= len) e[i] -= len;
+    this.pos -= len;
+    this.finishRecording();
   }
 
   clear(): void {
     for (const t of this.tracks) t.slot.allOff();
     this.tracks = [];
     this.rec = null;
+    this.freeRun = false;
     this.pending = null;
     this.state = "idle";
     this.pos = 0;
@@ -153,6 +176,14 @@ export class Looper {
     }
     if (!this.running) return ticks;
 
+    if (this.freeRun) {
+      const from = this.pos;
+      this.pos += dBeats;
+      if (this.metronome) this.collectTicks(from, this.pos, 0, spb, ticks);
+      if (this.pos >= MAX_BARS * BEATS_PER_BAR) this.closeFreeRun();
+      return ticks;
+    }
+
     const start = this.pos;
     let end = start + dBeats;
     const wraps = end >= this.loopBeats;
@@ -195,6 +226,7 @@ export class Looper {
     const track: LoopTrack = { id, name: spec.name, slot: this.makeSlot(spec, id), muted: false, events: [] };
     this.tracks.push(track);
     this.rec = track;
+    this.freeRun = this.tracks.length === 1;
     this.heldDuringRec.clear();
     this.state = "recording";
   }
