@@ -12,6 +12,7 @@
       <video id="video" playsinline muted></video>
       <canvas id="overlay"></canvas>
       <div id="flash"></div>
+      <div id="coach" hidden></div>
       <div id="start-screen">
         <h1>Draw to Sound · Faz 0 Lab</h1>
         <p>El takibi, ses motoru ve gecikme ölçümü denemeleri.<br />Kamera görüntüsü cihazınızdan çıkmaz.</p>
@@ -34,6 +35,7 @@
       <label>Pinch kapa <input id="pinch-off" type="range" min="20" max="60" value="40" /><span id="pinch-off-v">0.40</span></label>
       <label><input id="flash-mode" type="checkbox" /> Gecikme testi: nota başında ekranı parlat</label>
       <p class="hint">Boşluk tuşu = tık + parlama (yalnızca ses yolu ölçümü).</p>
+      <button id="recalibrate">Yeniden kalibre et</button>
       <button id="report">Raporu indir (JSON)</button>
     </aside>
     <script type="module" src="/src/lab/main.ts"></script>

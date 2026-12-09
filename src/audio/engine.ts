@@ -1,6 +1,22 @@
 import workletUrl from "./engine.worklet.ts?worker&url";
 import { SpscRing } from "./ringBuffer";
 import { EV, RECORD_SIZE, RING_CAPACITY, nowAbsMs } from "./controlEvents";
+import { toInt16 } from "./sampler";
+
+export interface InstrumentManifest {
+  id: string;
+  name: string;
+  velocityLayers: number[];
+  release: number;
+  zones: { file: string; root: number; layer: number }[];
+}
+
+export interface LoadProgress {
+  loaded: number;
+  total: number;
+  /** True once one full velocity layer covers the whole range (instrument is playable). */
+  playable: boolean;
+}
 
 export interface AudioStats {
   sampleRate: number;
@@ -37,6 +53,41 @@ export class AudioEngine {
     };
     this.node.connect(this.ctx.destination);
     await this.ctx.resume();
+  }
+
+  /**
+   * Loads a multi-sample instrument progressively: the middle velocity layer first
+   * (playable after ~1/5 of the download), then the remaining layers.
+   */
+  async loadInstrument(baseUrl: string, onProgress?: (p: LoadProgress) => void): Promise<InstrumentManifest> {
+    if (!this.node) throw new Error("engine not started");
+    const manifest: InstrumentManifest = await (await fetch(`${baseUrl}/instrument.json`)).json();
+    const layers = manifest.velocityLayers;
+    this.node.port.postMessage({ type: "instrument", layers, release: manifest.release });
+    const mid = layers[Math.floor(layers.length / 2)];
+    const order = [...manifest.zones].sort((a, b) => Number(b.layer === mid) - Number(a.layer === mid));
+    const firstLayerCount = manifest.zones.filter((z) => z.layer === mid).length;
+    let loaded = 0;
+    const loadOne = async (z: InstrumentManifest["zones"][number]) => {
+      const buf = await (await fetch(`${baseUrl}/${z.file}`)).arrayBuffer();
+      const audio = await this.ctx.decodeAudioData(buf);
+      const left = toInt16(audio.getChannelData(0));
+      const right = audio.numberOfChannels > 1 ? toInt16(audio.getChannelData(1)) : left.slice();
+      this.node!.port.postMessage(
+        { type: "zone", root: z.root, layer: z.layer, sampleRate: audio.sampleRate, left, right },
+        [left.buffer, right.buffer],
+      );
+      loaded++;
+      onProgress?.({ loaded, total: order.length, playable: loaded >= firstLayerCount });
+    };
+    // Middle layer first (in parallel), then the rest with limited concurrency.
+    await Promise.all(order.slice(0, firstLayerCount).map(loadOne));
+    const rest = order.slice(firstLayerCount);
+    const workers = Array.from({ length: 6 }, async () => {
+      while (rest.length) await loadOne(rest.shift()!);
+    });
+    await Promise.all(workers);
+    return manifest;
   }
 
   send(type: number, id = 0, a = 0, b = 0): boolean {

@@ -67,6 +67,21 @@ export class GesturePipeline {
 
   constructor(private cfg: PipelineConfig = DEFAULT_PIPELINE) {}
 
+  /** Applies lab/calibration settings on top of the current config. */
+  applySettings(s: import("./messages").PipelineSettings): void {
+    const hand = { ...this.cfg.hand };
+    if (s.pinchOn !== undefined) hand.pinchOn = s.pinchOn;
+    if (s.pinchOff !== undefined) hand.pinchOff = s.pinchOff;
+    const lanes = { ...this.cfg.lanes };
+    if (s.lanesTop !== undefined) lanes.top = s.lanesTop;
+    if (s.lanesBottom !== undefined) lanes.bottom = s.lanesBottom;
+    this.configure({ hand, lanes, ...(s.predictMs !== undefined ? { predictMs: s.predictMs } : {}) });
+  }
+
+  get config(): PipelineConfig {
+    return this.cfg;
+  }
+
   configure(cfg: Partial<PipelineConfig>): void {
     this.cfg = { ...this.cfg, ...cfg };
     for (const s of this.slots.values()) {

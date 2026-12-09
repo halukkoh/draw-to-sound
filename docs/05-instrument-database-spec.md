@@ -53,12 +53,12 @@ Aralıklar sounding (duyulan) MIDI notalarıdır. "Kaynak" sütunu 04'teki katma
 | Aralık | A0–C8 (21–108) | E1–G7 (28–103, 73 tuş) | C1–C8 |
 | Kaynak | A: Salamander (Faz 1); HQ modu 16 katman | S: tine modeli; A: Greg Sullivan E-Pianos (CC-BY) referans/yedek | S |
 | Örnekleme | her 3 yarım ton | — (model) | — |
-| Velocity | 8 (HQ 16) | sürekli (model) | — |
+| Velocity | 5 std (v3/6/9/12/16) · HQ 16 | sürekli (model) | — |
 | Artikülasyon | sustain, pedal (damper), release | sustain, release, "bark" (yüksek velocity) | — |
 | Polifoni | 48 | 32 | 16 |
 | Karakter DSP | sympathetic resonance (basit), stereo genişlik | tremolo/auto-pan, sürüş (amp sat.), chorus | 2 osc + wavetable, filtre, env, LFO |
 | Efekt önerisi | EQ, comp, hall reverb | phaser, chorus, plate reverb, tape | delay, chorus, reverb, bitcrusher |
-| RAM (std) | ~110 MB | < 5 MB | < 5 MB |
+| RAM (std) | ~170 MB (Int16), indirme 12 MB | < 5 MB | < 5 MB |
 
 ### B. STRINGS
 

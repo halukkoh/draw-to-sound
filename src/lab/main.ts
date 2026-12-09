@@ -4,7 +4,9 @@
  */
 import { AudioEngine } from "../audio/engine";
 import { EV, nowAbsMs } from "../audio/controlEvents";
-import type { FromWorker, FrameTimings, ToWorker } from "../vision/messages";
+import type { FromWorker, FrameTimings, PipelineSettings, ToWorker } from "../vision/messages";
+import { loadCalibration, saveCalibration, type Calibration } from "../vision/calibration";
+import { runCalibrationFlow } from "./calibrationFlow";
 import { DEFAULT_MODEL_URL, createHandLandmarker } from "../vision/handLandmarker";
 import { GesturePipeline, DEFAULT_PIPELINE, type HandView, type HandInput } from "../vision/pipeline";
 import { PitchLanes } from "../vision/pitchLanes";
@@ -34,7 +36,39 @@ const lanesForDrawing = new PitchLanes(DEFAULT_PIPELINE.lanes);
 
 let engine: AudioEngine;
 let worker: Worker | null = null;
+let mainPipeline: GesturePipeline | null = null;
 let inFlight = false;
+let pianoStatus = "yükleniyor…";
+let currentSettings: PipelineSettings = { predictMs: 30 };
+
+/** Sends settings to wherever the gesture pipeline runs (worker or main thread). */
+function applySettings(s: PipelineSettings) {
+  currentSettings = { ...currentSettings, ...s };
+  if (currentSettings.lanesTop !== undefined) lanesForDrawing.cfg = { ...lanesForDrawing.cfg, top: currentSettings.lanesTop };
+  if (currentSettings.lanesBottom !== undefined) lanesForDrawing.cfg = { ...lanesForDrawing.cfg, bottom: currentSettings.lanesBottom };
+  worker?.postMessage({ type: "configure", settings: currentSettings } satisfies ToWorker);
+  mainPipeline?.applySettings(currentSettings);
+}
+
+function calibrationSettings(c: Calibration): PipelineSettings {
+  return { pinchOn: c.pinchOn, pinchOff: c.pinchOff, lanesTop: c.top, lanesBottom: c.bottom };
+}
+
+let calibrating = false;
+async function runCalibration() {
+  if (calibrating) return;
+  calibrating = true;
+  try {
+    const cal = await runCalibrationFlow({ video, coach: $("coach"), getViews: () => views });
+    if (cal) {
+      saveCalibration(cal);
+      applySettings(calibrationSettings(cal));
+      syncSliders();
+    }
+  } finally {
+    calibrating = false;
+  }
+}
 
 // ---------- start ----------
 $<HTMLButtonElement>("start").onclick = async () => {
@@ -64,6 +98,20 @@ $<HTMLButtonElement>("start").onclick = async () => {
     bindControls();
     requestAnimationFrame(draw);
     setInterval(renderStats, 250);
+
+    engine
+      .loadInstrument(new URL("/instruments/grand-piano", location.href).toString().replace(/\/$/, ""), (p) => {
+        pianoStatus = p.loaded === p.total ? "hazır" : `${p.playable ? "çalınabilir, " : ""}${p.loaded}/${p.total}`;
+      })
+      .catch((err) => (pianoStatus = `yüklenemedi: ${err instanceof Error ? err.message : err}`));
+
+    const saved = loadCalibration();
+    if (saved) {
+      applySettings(calibrationSettings(saved));
+      syncSliders();
+    } else {
+      runCalibration();
+    }
   } catch (err) {
     errEl.textContent = err instanceof Error ? err.message : String(err);
   }
@@ -103,6 +151,7 @@ async function startMainThread(delegate: "GPU" | "CPU") {
   const landmarker = await createHandLandmarker({ wasmBase: WASM_BASE, modelUrl: DEFAULT_MODEL_URL, delegate });
   delegateInUse = delegate;
   const pipeline = new GesturePipeline(DEFAULT_PIPELINE);
+  mainPipeline = pipeline;
   let lastTs = -1;
   pumpFrames(async (bitmap, tMs, captureAbsMs) => {
     const receivedAbsMs = nowAbsMs();
@@ -150,7 +199,7 @@ function onResult(v: HandView[], t: FrameTimings, eventCount: number) {
   for (const h of v) {
     const tr = trails.get(h.id) ?? [];
     tr.push({ x: h.tip.x, y: h.tip.y, t: now, on: h.phase === "ENGAGED" });
-    while (tr.length && now - tr[0].t > 1200) tr.shift();
+    while (tr.length && now - tr[0].t > TRAIL_MS) tr.shift();
     trails.set(h.id, tr);
   }
   if (eventCount > 0 && flashMode && v.some((h) => h.phase === "ENGAGED")) flash();
@@ -171,18 +220,27 @@ window.addEventListener("keydown", (e) => {
 });
 
 // ---------- controls ----------
+function syncSliders() {
+  const set = (id: string, v: number | undefined, scale: number) => {
+    if (v === undefined) return;
+    $<HTMLInputElement>(id).value = String(Math.round(v * scale));
+    $(`${id}-v`).textContent = scale === 1 ? String(v) : v.toFixed(2);
+  };
+  set("predict", currentSettings.predictMs, 1);
+  set("pinch-on", currentSettings.pinchOn, 100);
+  set("pinch-off", currentSettings.pinchOff, 100);
+}
+
 function bindControls() {
-  const send = (m: ToWorker) => worker?.postMessage(m);
   const predict = $<HTMLInputElement>("predict");
   const on = $<HTMLInputElement>("pinch-on");
   const off = $<HTMLInputElement>("pinch-off");
   const update = () => {
-    $("predict-v").textContent = predict.value;
-    $("pinch-on-v").textContent = (Number(on.value) / 100).toFixed(2);
-    $("pinch-off-v").textContent = (Number(off.value) / 100).toFixed(2);
-    send({ type: "configure", predictMs: Number(predict.value), pinchOn: Number(on.value) / 100, pinchOff: Number(off.value) / 100 });
+    applySettings({ predictMs: Number(predict.value), pinchOn: Number(on.value) / 100, pinchOff: Number(off.value) / 100 });
+    syncSliders();
   };
   for (const el of [predict, on, off]) el.oninput = update;
+  $<HTMLButtonElement>("recalibrate").onclick = () => runCalibration();
   $<HTMLInputElement>("flash-mode").onchange = (e) => (flashMode = (e.target as HTMLInputElement).checked);
   $<HTMLButtonElement>("report").onclick = downloadReport;
 }
@@ -199,6 +257,7 @@ function renderStats() {
   const est50 = stats.captureToEventsMs.percentile(50) + stats.queueMs.percentile(50) + out;
   const est95 = stats.captureToEventsMs.percentile(95) + stats.queueMs.percentile(95) + out;
   const rows: [string, string][] = [
+    ["Grand Piano", pianoStatus],
     ["Çıkarım yeri / delegate", `${whereInUse} / ${delegateInUse}`],
     ["Kamera fps", fmt(stats.cameraFps.percentile(50), 0)],
     ["Çıkarım ms (p50 / p95)", `${fmt(stats.inferenceMs.percentile(50))} / ${fmt(stats.inferenceMs.percentile(95))}`],
@@ -241,6 +300,7 @@ const HAND_EDGES = [
   [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
   [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
 ];
+const TRAIL_MS = 1600;
 const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const noteName = (m: number) => `${NOTE_NAMES[m % 12]}${Math.floor(m / 12) - 1}`;
 
@@ -274,22 +334,30 @@ function draw() {
     }
   }
 
-  // trails
+  // trails: additive neon ribbon — wide soft glow pass + thin bright core (Faz 1 görsel iz)
   const now = performance.now();
+  ctx2d.save();
+  ctx2d.globalCompositeOperation = "lighter";
+  ctx2d.lineCap = "round";
+  ctx2d.lineJoin = "round";
   for (const tr of trails.values()) {
-    for (let i = 1; i < tr.length; i++) {
-      const a = tr[i - 1], b = tr[i];
-      const life = 1 - (now - b.t) / 1200;
-      if (life <= 0) continue;
-      ctx2d.strokeStyle = b.on ? `rgba(120,220,255,${life})` : `rgba(255,255,255,${life * 0.25})`;
-      ctx2d.lineWidth = (b.on ? 10 : 3) * devicePixelRatio * life;
-      ctx2d.lineCap = "round";
-      ctx2d.beginPath();
-      ctx2d.moveTo(a.x * w, a.y * h);
-      ctx2d.lineTo(b.x * w, b.y * h);
-      ctx2d.stroke();
+    for (const pass of [0, 1]) {
+      for (let i = 1; i < tr.length; i++) {
+        const a = tr[i - 1], b = tr[i];
+        const life = 1 - (now - b.t) / TRAIL_MS;
+        if (life <= 0 || (!b.on && pass === 0)) continue;
+        const width = b.on ? (pass === 0 ? 26 : 6) : 2;
+        const alpha = b.on ? (pass === 0 ? 0.16 : 0.9) : 0.2;
+        ctx2d.strokeStyle = b.on ? `hsla(${195 - 40 * (1 - life)}, 95%, ${pass === 0 ? 60 : 82}%, ${alpha * life})` : `rgba(255,255,255,${alpha * life})`;
+        ctx2d.lineWidth = width * devicePixelRatio * (0.35 + 0.65 * life);
+        ctx2d.beginPath();
+        ctx2d.moveTo(a.x * w, a.y * h);
+        ctx2d.lineTo(b.x * w, b.y * h);
+        ctx2d.stroke();
+      }
     }
   }
+  ctx2d.restore();
 
   // skeletons + cursors
   for (const v of views) {

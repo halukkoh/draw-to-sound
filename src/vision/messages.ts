@@ -3,7 +3,16 @@ import type { HandView } from "./pipeline";
 export type ToWorker =
   | { type: "init"; wasmBase: string; modelUrl: string; delegate: "GPU" | "CPU"; ring: SharedArrayBuffer | null }
   | { type: "frame"; bitmap: ImageBitmap; tMs: number; captureAbsMs: number }
-  | { type: "configure"; predictMs?: number; pinchOn?: number; pinchOff?: number };
+  | { type: "configure"; settings: PipelineSettings };
+
+/** Runtime-tunable subset of the pipeline config (lab sliders + calibration). */
+export interface PipelineSettings {
+  predictMs?: number;
+  pinchOn?: number;
+  pinchOff?: number;
+  lanesTop?: number;
+  lanesBottom?: number;
+}
 
 export interface FrameTimings {
   /** Absolute ms when the camera captured the frame (rVFC captureTime) or when it was grabbed. */
